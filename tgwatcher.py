@@ -17,6 +17,7 @@ import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, utils
@@ -46,6 +47,7 @@ DATA = Path(os.getenv("DATA_DIR", "") or BASE / "data")
 MEDIA_DIR = DATA / "media"
 DOWNLOAD_CONCURRENCY = 3
 POLL_REFRESH_SECONDS = int(os.getenv("POLL_REFRESH_SECONDS", "60"))
+TZ = ZoneInfo(os.getenv("TIMEZONE", "").strip()) if os.getenv("TIMEZONE", "").strip() else None  # None = server time
 POLL_WATCH_DAYS = 7  # keep re-reading a poll for this long after it was posted
 
 DATA.mkdir(parents=True, exist_ok=True)
@@ -113,7 +115,7 @@ def now_iso() -> str:
 
 
 def fmt_date(iso: str) -> str:
-    return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+    return datetime.fromisoformat(iso).astimezone(TZ).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def remove_media_file(path: str | None) -> None:
@@ -776,11 +778,24 @@ async def main() -> None:
             return
         db.execute("UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?", key)
         db.commit()
-        await report_deleted(row)
+        for attempt in range(3):
+            try:
+                await report_deleted(row)
+                return
+            except Exception:
+                log.exception("report for %s/%s failed (attempt %d/3)", key[0], key[1], attempt + 1)
+                await asyncio.sleep(2 * (attempt + 1))
+        # give up for now, but don't pretend it was delivered
+        db.execute("UPDATE messages SET deleted = 0 WHERE chat_id = ? AND msg_id = ?", key)
+        db.commit()
 
     @user.on(events.NewMessage())
     async def on_new(event):
         try:
+            if db.execute(
+                "SELECT 1 FROM messages WHERE chat_id = ? AND msg_id = ?", (event.chat_id, event.message.id)
+            ).fetchone():
+                return  # replayed update (e.g. after catch_up): keep what we already have
             await store(event.message, event)
         except Exception:
             log.exception("failed to store message")
@@ -876,10 +891,17 @@ async def main() -> None:
                         (msg_id,),
                     ).fetchall()
                 if not rows:
-                    unknown += 1
+                    seen = db.execute(
+                        "SELECT 1 FROM messages WHERE chat_id = ? AND msg_id = ?", (event.chat_id, msg_id)
+                    ).fetchone() if event.chat_id is not None else None
+                    if not seen:  # reported before (or sent to you already): not "unknown"
+                        unknown += 1
                     continue
                 for row in rows:
-                    await deliver_deleted(row)
+                    try:
+                        await deliver_deleted(row)
+                    except Exception:
+                        log.exception("failed to report deleted message %s", msg_id)
             if unknown and event.chat_id is not None:
                 try:
                     title = display_name(await user.get_entity(event.chat_id))
@@ -1018,12 +1040,20 @@ async def main() -> None:
     log.info("watching %d dialogs as %s, reports go to user %d via @%s", dialogs, display_name(me), owner_id, bot_me.username)
     await send_card("✅ tgwatcher started", notes=(f"Watching {dialogs} chats.",))
 
-    await asyncio.gather(
-        user.run_until_disconnected(),
-        bot.run_until_disconnected(),
-        cleanup_loop(),
-        poll_refresh_loop(),
-    )
+    try:
+        await asyncio.gather(
+            user.run_until_disconnected(),
+            bot.run_until_disconnected(),
+            cleanup_loop(),
+            poll_refresh_loop(),
+        )
+    except Exception as e:
+        log.exception("tgwatcher stopped")
+        try:  # best effort: you would otherwise never notice it stopped watching
+            await send_card("⚠️ tgwatcher stopped", notes=(f"<i>{esc(type(e).__name__)}: {esc(e)}</i>",))
+        except Exception:
+            pass
+        raise
 
 
 if __name__ == "__main__":
