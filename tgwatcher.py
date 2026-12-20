@@ -20,6 +20,8 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from telethon import TelegramClient, events, utils
+from telethon.extensions import html as tl_html
+from telethon.tl import types as T
 from telethon.tl.types import MessageMediaPoll, PeerChannel, UpdateMessagePoll, User
 
 BASE = Path(__file__).resolve().parent
@@ -92,7 +94,14 @@ db.executescript(
 if "ttl_seconds" not in {r["name"] for r in db.execute("PRAGMA table_info(messages)")}:
     db.execute("ALTER TABLE messages ADD COLUMN ttl_seconds INTEGER")  # self-destruct timer
 _cols = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
-for _name, _type in (("poll_id", "INTEGER"), ("poll_json", "TEXT"), ("poll_closed", "INTEGER")):
+for _name, _type in (
+    ("poll_id", "INTEGER"), ("poll_json", "TEXT"), ("poll_closed", "INTEGER"),
+    ("media_desc", "TEXT"),    # readable description of non-file media (location, contact, ...)
+    ("media_native", "TEXT"),  # JSON to resend location/venue/contact as the real thing
+    ("media_sig", "TEXT"),     # id of the photo/document, to notice replaced media
+    ("context", "TEXT"),       # forwarded-from / reply-to lines
+    ("text_html", "TEXT"),     # message text with its formatting ('' = none, NULL = unknown)
+):
     if _name not in _cols:
         db.execute(f"ALTER TABLE messages ADD COLUMN {_name} {_type}")
 db.execute("CREATE INDEX IF NOT EXISTS idx_poll ON messages (poll_id)")
@@ -199,6 +208,8 @@ def display_name(ent) -> str:
 
 
 def media_kind(m) -> str | None:
+    if isinstance(m.media, T.MessageMediaWebPage):
+        return "webpage"  # m.photo/m.document would return the preview image
     if m.photo:
         return "photo"
     if m.voice:
@@ -336,6 +347,102 @@ def diff_snapshots(old: dict, new: dict) -> list[dict]:
     return ev
 
 
+def media_sig(media) -> str | None:
+    if isinstance(media, T.MessageMediaPhoto) and getattr(media.photo, "id", None):
+        return f"photo:{media.photo.id}"
+    if isinstance(media, T.MessageMediaDocument) and getattr(media.document, "id", None):
+        return f"doc:{media.document.id}"
+    return None
+
+
+def describe_media(media) -> tuple[str | None, dict | None, bool]:
+    """For media that is not a file: (readable description, data to resend it natively, is_live)."""
+    if isinstance(media, (T.MessageMediaGeo, T.MessageMediaGeoLive)):
+        live = isinstance(media, T.MessageMediaGeoLive)
+        g = media.geo
+        if not isinstance(g, T.GeoPoint):
+            return "📍 Location (not available)", None, live
+        link = f"https://maps.google.com/?q={g.lat},{g.long}"
+        label = "Live location" if live else "Location"
+        return f"📍 {label}: {g.lat:.6f}, {g.long:.6f}\n{link}", {"t": "geo", "lat": g.lat, "long": g.long}, live
+    if isinstance(media, T.MessageMediaVenue):
+        g = media.geo
+        ok = isinstance(g, T.GeoPoint)
+        lat, lng = (g.lat, g.long) if ok else (0, 0)
+        desc = f"📍 Venue: {media.title}\n{media.address}" + (f"\nhttps://maps.google.com/?q={lat},{lng}" if ok else "")
+        native = {
+            "t": "venue", "lat": lat, "long": lng, "title": media.title, "address": media.address,
+            "provider": media.provider, "venue_id": media.venue_id, "venue_type": media.venue_type,
+        } if ok else None
+        return desc, native, False
+    if isinstance(media, T.MessageMediaContact):
+        name = " ".join(x for x in (media.first_name, media.last_name) if x)
+        desc = f"👤 Contact: {name}\n📞 {media.phone_number}" + (f"\nTelegram user id: {media.user_id}" if media.user_id else "")
+        native = {"t": "contact", "phone": media.phone_number, "first": media.first_name,
+                  "last": media.last_name or "", "vcard": media.vcard or ""}
+        return desc, native, False
+    if isinstance(media, T.MessageMediaDice):
+        return f"🎲 Dice {media.emoticon}: rolled {media.value}", None, False
+    if isinstance(media, T.MessageMediaGame):
+        return f"🎮 Game: {media.game.title} ({media.game.short_name})", None, False
+    if isinstance(media, T.MessageMediaInvoice):
+        amount = f"{media.total_amount} ⭐" if media.currency == "XTR" else f"{media.total_amount / 100:.2f} {media.currency}"
+        return f"🧾 Invoice: {media.title}\n{media.description}\nTotal: {amount}", None, False
+    if isinstance(media, T.MessageMediaGiveaway):
+        prize = media.prize_description or (f"{media.months} months of Premium" if media.months else f"{media.stars} ⭐" if media.stars else "prize")
+        until = media.until_date.astimezone().strftime("%Y-%m-%d %H:%M") if media.until_date else "?"
+        return f"🎁 Giveaway: {media.quantity} × {prize}\nEnds: {until}\nChannels: {', '.join(map(str, media.channels))}", None, False
+    if isinstance(media, T.MessageMediaGiveawayResults):
+        prize = media.prize_description or (f"{media.months} months of Premium" if media.months else f"{media.stars} ⭐" if media.stars else "prize")
+        return f"🎁 Giveaway results: {media.winners_count} winner(s), {prize}", None, False
+    if isinstance(media, T.MessageMediaPaidMedia):
+        return f"💰 Paid media ({media.stars_amount} ⭐), not downloadable", None, False
+    if isinstance(media, T.MessageMediaStory):
+        story = media.story
+        cap = f"\n{story.caption}" if isinstance(story, T.StoryItem) and story.caption else ""
+        return f"📖 Story #{media.id} from {utils.get_peer_id(media.peer)}{cap}", None, False
+    if isinstance(media, T.MessageMediaToDo):
+        done = {c.id for c in (media.completions or [])}
+        lines = [f"☑️ To-do list: {_tw(media.todo.title)}"]
+        lines += [f"{'✅' if i.id in done else '⬜'} {_tw(i.title)}" for i in media.todo.list]
+        return "\n".join(lines), None, False
+    if isinstance(media, T.MessageMediaWebPage):
+        wp = media.webpage
+        if not isinstance(wp, T.WebPage):
+            return None, None, False
+        head = " — ".join(x for x in (getattr(wp, "site_name", None), wp.title) if x)
+        lines = [f"🔗 {head}" if head else "🔗 Link preview"]
+        if wp.description:
+            lines.append(wp.description[:300])
+        lines.append(wp.url)
+        return "\n".join(lines), None, False
+    if isinstance(media, T.MessageMediaUnsupported):
+        return "❔ Message type not supported by this client", None, False
+    if media is not None and not isinstance(
+        media, (T.MessageMediaPhoto, T.MessageMediaDocument, T.MessageMediaPoll, T.MessageMediaEmpty)
+    ):
+        return f"📎 {type(media).__name__.replace('MessageMedia', '')}", None, False
+    return None, None, False
+
+
+def native_media(info: dict):
+    """Input media that makes the bot send the location/venue/contact as the real thing."""
+    t = info["t"]
+    if t == "geo":
+        return T.InputMediaGeoPoint(T.InputGeoPoint(info["lat"], info["long"]))
+    if t == "venue":
+        return T.InputMediaVenue(
+            T.InputGeoPoint(info["lat"], info["long"]), info["title"], info["address"],
+            info["provider"] or "", info["venue_id"] or "", info["venue_type"] or "",
+        )
+    return T.InputMediaContact(info["phone"], info["first"], info["last"], info["vcard"])
+
+
+def html_of(text: str, entities) -> str:
+    """Message text as Telegram HTML; empty string when it has no formatting."""
+    return tl_html.unparse(text, entities) if entities else ""
+
+
 def chunks(text: str, size: int = 4000):
     for i in range(0, len(text), size):
         yield text[i : i + size]
@@ -454,39 +561,66 @@ async def main() -> None:
             classic.append(note)
         await send_info("".join(rich), "\n".join(classic))
 
+    async def send_formatted(text: str, formatted: str | None) -> None:
+        """The message text with its original formatting; plain if that can't be sent."""
+        if not text:
+            return
+        if formatted and len(text) <= 3500:
+            try:
+                await bot.send_message(owner_id, formatted, parse_mode="html", link_preview=False)
+                return
+            except Exception as e:
+                log.warning("formatted copy failed (%s), sending plain text", e)
+        await send_plain(text)
+
     async def send_copy(row) -> None:
-        """The exact message: media as a normal file, text unformatted."""
+        """The exact message: media as a normal file, text with its formatting."""
         text = row["text"] or ""
+        formatted = row["text_html"] or None
         path, kind = row["media_path"], row["media_kind"]
         if path and Path(path).exists():
             try:
                 no_caption = kind in ("video_note", "sticker")
-                caption = text if text and not no_caption and len(text) <= 1000 else None
-                await bot.send_file(
-                    owner_id,
-                    path,
-                    caption=caption,
-                    parse_mode=None,
-                    voice_note=(kind == "voice"),
-                    video_note=(kind == "video_note"),
-                )
-                if text and caption is None:
-                    await send_plain(text)
+                fits = bool(text) and not no_caption and len(text) <= 1000
+                kw = dict(voice_note=(kind == "voice"), video_note=(kind == "video_note"))
+                sent = False
+                if fits and formatted:
+                    try:
+                        await bot.send_file(owner_id, path, caption=formatted, parse_mode="html", **kw)
+                        sent = True
+                    except Exception as e:
+                        log.warning("formatted caption failed (%s), using plain caption", e)
+                if not sent:
+                    await bot.send_file(owner_id, path, caption=text if fits else None, parse_mode=None, **kw)
+                if text and not fits:
+                    await send_formatted(text, formatted)
                 return
             except Exception:
                 log.exception("sending media of %s/%s failed", row["chat_id"], row["msg_id"])
-        if text:
-            await send_plain(text)
+        if row["media_native"]:
+            try:
+                await bot.send_file(owner_id, native_media(json.loads(row["media_native"])))
+            except Exception:
+                log.exception("sending %s natively failed, sending its description", kind)
+                await send_plain(row["media_desc"] or "")
+        elif row["media_desc"] and kind != "webpage":
+            await send_plain(row["media_desc"])
+        await send_formatted(text, formatted)
 
     async def report_deleted(row, title: str | None = None) -> None:
         if not title:
             title = "⏳ Self-destructing media expired" if row["ttl_seconds"] else "🗑 Deleted message"
         kind = row["media_kind"]
         saved = bool(row["media_path"] and Path(row["media_path"]).exists())
-        notes = []
+        notes = [esc(line) for line in (row["context"] or "").split("\n") if line]
         if kind and kind != "poll":
-            detail = "copy below" if saved else (row["media_note"] or "not saved")
-            notes.append(f"📎 <i>{esc(kind)}: {esc(detail)}</i>")
+            if row["media_desc"] and kind == "webpage":
+                notes += [f"<i>{esc(line)}</i>" for line in row["media_desc"].split("\n")]
+            elif row["media_desc"]:
+                notes.append(f"📎 <i>{esc(kind)}</i>")
+            else:
+                detail = "copy below" if saved else (row["media_note"] or "not saved")
+                notes.append(f"📎 <i>{esc(kind)}: {esc(detail)}</i>")
         await send_card(title, row, notes=tuple(notes))
         await send_copy(row)
 
@@ -543,6 +677,26 @@ async def main() -> None:
             db.execute("UPDATE messages SET deleted = 0 WHERE chat_id = ? AND msg_id = ?", key)
             db.commit()  # the copy will be sent when it expires instead
 
+    async def build_context(msg, chat_id: int) -> str:
+        lines = []
+        if msg.fwd_from:
+            name = None
+            try:
+                fwd = msg.forward
+                ent = await fwd.get_chat() or await fwd.get_sender()
+                name = display_name(ent) if ent else None
+            except Exception:
+                pass
+            lines.append(f"↪️ Forwarded from {name or msg.fwd_from.from_name or 'unknown'}")
+        rid = getattr(msg.reply_to, "reply_to_msg_id", None) if msg.reply_to else None
+        if rid:
+            r = db.execute(
+                "SELECT text, media_kind FROM messages WHERE chat_id = ? AND msg_id = ?", (chat_id, rid)
+            ).fetchone()
+            snippet = (r["text"] or f"[{r['media_kind']}]").replace("\n", " ")[:80] if r else ""
+            lines.append(f"💬 In reply to: “{snippet}”" if snippet else f"💬 In reply to message #{rid}")
+        return "\n".join(lines)
+
     async def store(msg, event) -> None:
         chat_id = event.chat_id
         if chat_id == bot_me.id:
@@ -556,7 +710,8 @@ async def main() -> None:
         note = None
         want_download = False
         size = 0
-        if kind and (msg.photo or msg.document):
+        desc, native, _live = describe_media(msg.media)
+        if kind and isinstance(msg.media, (T.MessageMediaPhoto, T.MessageMediaDocument)):
             size = (msg.file.size if msg.file and msg.file.size else 0)
             if size > MEDIA_MAX_BYTES:
                 note = f"{human_size(size)}, not saved (over {human_size(MEDIA_MAX_BYTES)} limit)"
@@ -564,7 +719,7 @@ async def main() -> None:
                 want_download = True
         elif kind == "poll":
             pass
-        elif kind:
+        elif kind and not desc:
             note = "not downloadable"
         poll_media = msg.media if isinstance(msg.media, MessageMediaPoll) else None
         snap = build_snapshot(poll_media.poll, poll_media.results, None) if poll_media else None
@@ -573,7 +728,8 @@ async def main() -> None:
         db.execute(
             "INSERT OR REPLACE INTO messages (chat_id, msg_id, is_channel, sender_id, "
             "sender_name, chat_title, date, text, media_kind, media_note, created_at, "
-            "ttl_seconds, poll_id, poll_json, poll_closed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "ttl_seconds, poll_id, poll_json, poll_closed, media_desc, media_native, media_sig, "
+            "context, text_html) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 chat_id,
                 msg.id,
@@ -590,6 +746,11 @@ async def main() -> None:
                 poll_media.poll.id if poll_media else None,
                 json.dumps(snap) if snap else None,
                 int(snap["closed"]) if snap else None,
+                desc,
+                json.dumps(native) if native else None,
+                media_sig(msg.media),
+                await build_context(msg, chat_id),
+                "" if snap else html_of(msg.raw_text or "", msg.entities),
             ),
         )
         db.commit()
@@ -624,6 +785,36 @@ async def main() -> None:
         except Exception:
             log.exception("failed to store message")
 
+    async def handle_media_edit(row, msg, event) -> None:
+        """Report media that was swapped in an edit; quietly track previews and live locations."""
+        desc, native, live = describe_media(msg.media)
+        sig = media_sig(msg.media)
+        kind = media_kind(msg)
+        key = (row["chat_id"], row["msg_id"])
+        if sig:
+            changed = bool(row["media_sig"]) and sig != row["media_sig"]
+        else:
+            changed = row["media_desc"] is not None and desc is not None and desc != row["media_desc"]
+        if kind == "webpage" or live or not changed:
+            if desc != row["media_desc"] or kind != row["media_kind"]:
+                # link previews load after sending and live locations move: just keep the latest
+                if not sig and kind in ("webpage", None, row["media_kind"]):
+                    db.execute(
+                        "UPDATE messages SET media_desc = ?, media_native = ?, media_kind = ? "
+                        "WHERE chat_id = ? AND msg_id = ?",
+                        (desc, json.dumps(native) if native else None, kind, *key),
+                    )
+                    db.commit()
+            return
+        await send_card(
+            "🖼 Media changed in an edit",
+            row,
+            notes=("<i>The old content is the first message below. The new content is saved and will be sent if the message is deleted.</i>",),
+        )
+        await send_copy(row)
+        remove_media_file(row["media_path"])
+        await store(msg, event)
+
     @user.on(events.MessageEdited())
     async def on_edit(event):
         try:
@@ -645,24 +836,27 @@ async def main() -> None:
                 await deliver_deleted(row)
                 return
             new_text = msg.raw_text or ""
-            if new_text == row["text"]:
-                return
-            await send_card(
-                "✏️ Edited message",
-                row,
-                notes=("<i>The text before the edit is the first message below, the text after it is the second.</i>",),
-            )
-            await send_plain(row["text"] or "(empty)")
-            await send_plain(new_text or "(empty)")
-            db.execute(
-                "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
-                (chat_id, msg.id, row["text"], new_text, now_iso()),
-            )
-            db.execute(
-                "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?",
-                (new_text, chat_id, msg.id),
-            )
-            db.commit()
+            new_html = html_of(new_text, msg.entities)
+            old_html = row["text_html"]  # NULL on rows saved before formatting was kept
+            if new_text != row["text"] or (old_html is not None and new_html != old_html):
+                await send_card(
+                    "✏️ Edited message",
+                    row,
+                    notes=("<i>The text before the edit is the first message below, the text after it is the second.</i>",),
+                )
+                await send_formatted(row["text"] or "(empty)", old_html or None)
+                await send_formatted(new_text or "(empty)", new_html or None)
+                db.execute(
+                    "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
+                    (chat_id, msg.id, row["text"], new_text, now_iso()),
+                )
+                db.execute(
+                    "UPDATE messages SET text = ?, text_html = ? WHERE chat_id = ? AND msg_id = ?",
+                    (new_text, new_html, chat_id, msg.id),
+                )
+                db.commit()
+            if not row["deleted"]:
+                await handle_media_edit(row, msg, event)
         except Exception:
             log.exception("failed to handle edit")
 
