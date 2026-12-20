@@ -83,6 +83,8 @@ db.executescript(
     );
     """
 )
+if "ttl_seconds" not in {r["name"] for r in db.execute("PRAGMA table_info(messages)")}:
+    db.execute("ALTER TABLE messages ADD COLUMN ttl_seconds INTEGER")  # self-destruct timer
 db.commit()
 
 
@@ -303,7 +305,10 @@ async def main() -> None:
         )
 
     async def report_deleted(row) -> None:
-        head = header("🗑 Deleted message", row)
+        if row["ttl_seconds"]:
+            head = header("⏳ Self-destructing media expired", row)
+        else:
+            head = header("🗑 Deleted message", row)
         text = row["text"] or ""
         path = row["media_path"]
         kind = row["media_kind"]
@@ -340,30 +345,40 @@ async def main() -> None:
 
     # ---- storing incoming messages
 
-    async def download(msg, chat_id: int, size: int) -> None:
+    async def download(msg, chat_id: int, size: int, urgent: bool = False) -> None:
+        # Self-destructing media can vanish within seconds, so it skips the queue.
+        async with (asyncio.Semaphore(1) if urgent else sem):
+            await _download(msg, chat_id, size)
+
+    async def _download(msg, chat_id: int, size: int) -> None:
         global reserved_bytes
-        async with sem:
-            ensure_space(size)
-            reserved_bytes += size
-            try:
-                target = MEDIA_DIR / str(chat_id) / str(msg.id)
-                target.mkdir(parents=True, exist_ok=True)
-                # trailing separator: Telethon keeps the original file name
-                result = await msg.download_media(file=str(target) + os.sep)
-            except Exception:
-                log.exception("download failed for %s/%s", chat_id, msg.id)
-                remove_media_file(str(target / "x"))
-                return
-            finally:
-                reserved_bytes -= size
-                pending.pop((chat_id, msg.id), None)
-            if result:
-                db.execute(
-                    "UPDATE messages SET media_path = ?, media_size = ? "
-                    "WHERE chat_id = ? AND msg_id = ?",
-                    (str(result), os.path.getsize(result), chat_id, msg.id),
-                )
-                db.commit()
+        ensure_space(size)
+        reserved_bytes += size
+        target = MEDIA_DIR / str(chat_id) / str(msg.id)
+        result = None
+        try:
+            target.mkdir(parents=True, exist_ok=True)
+            # trailing separator: Telethon keeps the original file name
+            result = await msg.download_media(file=str(target) + os.sep)
+        except Exception:
+            log.exception("download failed for %s/%s", chat_id, msg.id)
+            remove_media_file(str(target / "x"))
+        finally:
+            reserved_bytes -= size
+            pending.pop((chat_id, msg.id), None)
+        if result:
+            db.execute(
+                "UPDATE messages SET media_path = ?, media_size = ? "
+                "WHERE chat_id = ? AND msg_id = ?",
+                (str(result), os.path.getsize(result), chat_id, msg.id),
+            )
+        else:
+            db.execute(
+                "UPDATE messages SET media_note = 'download failed' "
+                "WHERE chat_id = ? AND msg_id = ?",
+                (chat_id, msg.id),
+            )
+        db.commit()
 
     async def store(msg, event) -> None:
         chat_id = event.chat_id
@@ -387,10 +402,11 @@ async def main() -> None:
         elif kind:
             note = "not downloadable"
         chat_title = display_name(chat) if chat is not None else None
+        ttl = getattr(msg.media, "ttl_seconds", None)  # set on self-destructing media
         db.execute(
             "INSERT OR REPLACE INTO messages (chat_id, msg_id, is_channel, sender_id, "
-            "sender_name, chat_title, date, text, media_kind, media_note, created_at) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            "sender_name, chat_title, date, text, media_kind, media_note, created_at, "
+            "ttl_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 chat_id,
                 msg.id,
@@ -403,12 +419,33 @@ async def main() -> None:
                 kind,
                 note,
                 now_iso(),
+                ttl,
             ),
         )
         db.commit()
         if want_download:
-            task = asyncio.create_task(download(msg, chat_id, size))
+            if ttl:
+                log.info("self-destructing %s in %s/%s, saving it", kind, chat_id, msg.id)
+            task = asyncio.create_task(download(msg, chat_id, size, urgent=bool(ttl)))
             pending[(chat_id, msg.id)] = task
+
+    async def deliver_deleted(row) -> None:
+        """Send the saved copy of a deleted/expired message, once."""
+        key = (row["chat_id"], row["msg_id"])
+        task = pending.get(key)
+        if task:  # media still downloading: let it finish first
+            try:
+                await asyncio.wait_for(asyncio.shield(task), 300)
+            except Exception:
+                pass
+        row = db.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", key
+        ).fetchone()
+        if row is None or row["deleted"]:
+            return
+        db.execute("UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?", key)
+        db.commit()
+        await report_deleted(row)
 
     @user.on(events.NewMessage())
     async def on_new(event):
@@ -429,6 +466,10 @@ async def main() -> None:
             ).fetchone()
             if row is None:
                 await store(msg, event)
+                return
+            if row["ttl_seconds"] and not row["deleted"] and not msg.media:
+                # Opened and expired: Telegram strips the media instead of deleting the message
+                await deliver_deleted(row)
                 return
             new_text = msg.raw_text or ""
             if new_text == row["text"]:
@@ -468,22 +509,7 @@ async def main() -> None:
                     unknown += 1
                     continue
                 for row in rows:
-                    task = pending.get((row["chat_id"], row["msg_id"]))
-                    if task:  # media still downloading: let it finish first
-                        try:
-                            await asyncio.wait_for(asyncio.shield(task), 300)
-                        except Exception:
-                            pass
-                        row = db.execute(
-                            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
-                            (row["chat_id"], row["msg_id"]),
-                        ).fetchone()
-                    await report_deleted(row)
-                    db.execute(
-                        "UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?",
-                        (row["chat_id"], row["msg_id"]),
-                    )
-                    db.commit()
+                    await deliver_deleted(row)
             if unknown and event.chat_id is not None:
                 try:
                     title = display_name(await user.get_entity(event.chat_id))

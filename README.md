@@ -4,9 +4,11 @@ Watches all your Telegram chats. When a message is deleted, it sends you the sav
 
 Telegram never says what a deleted message contained, so tgwatcher saves every message as it arrives (SQLite plus downloaded media) and looks it up when a deletion shows up.
 
+- Self-destructing photos and videos are saved the moment they arrive. When they expire (a timer runs out, or the recipient opens a view-once item), the saved copy is sent to you, marked "⏳ Self-destructing media expired".
 - Per-file media limit: 200 MB (`MEDIA_MAX_MB`). Bigger files are logged as text only.
 - Total media limit: 30 GB (`MEDIA_TOTAL_MAX_GB`). When it's full, the oldest media is deleted first.
 - Messages and media older than 30 days are removed (`RETENTION_DAYS`).
+- Self-destructing media is best effort: Telegram may refuse to give a view-once item to a third-party client. If the download fails, you get a text notice instead of the media.
 - Secret chats can't be watched. Deletions that happen while tgwatcher is off are only caught if Telegram replays them on reconnect.
 
 ## How it works
