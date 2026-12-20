@@ -7,9 +7,11 @@ Two Telethon clients:
   * bot client:  uses the bot token, sends the reports to you
 """
 import asyncio
+import html
 import logging
 import os
 import sqlite3
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -217,6 +219,23 @@ def human_size(n: int) -> str:
     return f"{n} B"
 
 
+def esc(text) -> str:
+    return html.escape(str(text), quote=False)
+
+
+def visible_len(markup: str) -> int:
+    return len(html.unescape(re.sub(r"<[^>]+>", "", markup)))
+
+
+def quotes(text: str, size: int = 3000) -> list[str]:
+    """Message text as one or more <blockquote> blocks (long ones are collapsible)."""
+    out = []
+    for part in chunks(text, size):
+        tag = "<blockquote expandable>" if len(part) > 400 else "<blockquote>"
+        out.append(f"{tag}{esc(part)}</blockquote>")
+    return out
+
+
 def chunks(text: str, size: int = 4000):
     for i in range(0, len(text), size):
         yield text[i : i + size]
@@ -229,7 +248,7 @@ async def main() -> None:
     global reserved_bytes
     user = TelegramClient(str(DATA / "user"), API_ID, API_HASH)
     bot = TelegramClient(str(DATA / "bot"), API_ID, API_HASH)
-    bot.parse_mode = None  # send user content as plain text
+    bot.parse_mode = "html"  # every piece of user content below goes through esc()
 
     # --- login (user): interactive the first time only
     await user.connect()
@@ -292,16 +311,26 @@ async def main() -> None:
 
     # ---- sending reports
 
-    async def send_text(text: str) -> None:
-        for part in chunks(text):
-            await bot.send_message(owner_id, part, link_preview=False)
+    async def send_blocks(blocks: list[str]) -> None:
+        """Send HTML blocks, packed into as few messages as fit under Telegram's limit."""
+        messages, current = [], ""
+        for block in blocks:
+            if current and len(current) + len(block) + 1 > 3800:
+                messages.append(current)
+                current = ""
+            current = f"{current}\n{block}" if current else block
+        if current:
+            messages.append(current)
+        for m in messages:
+            await bot.send_message(owner_id, m, link_preview=False)
 
     def header(title: str, row) -> str:
+        # `title` is a fixed string from this file; everything from `row` is escaped
         return (
-            f"{title}\n"
-            f"Chat: {row['chat_title'] or row['chat_id']}\n"
-            f"From: {row['sender_name'] or row['sender_id']}\n"
-            f"Sent: {fmt_date(row['date'])}"
+            f"<b>{title}</b>\n"
+            f"💬 <b>Chat:</b> {esc(row['chat_title'] or row['chat_id'])}\n"
+            f"👤 <b>From:</b> {esc(row['sender_name'] or row['sender_id'])}\n"
+            f"🕒 <b>Sent:</b> {esc(fmt_date(row['date']))}"
         )
 
     async def report_deleted(row, title: str | None = None) -> None:
@@ -318,10 +347,10 @@ async def main() -> None:
             try:
                 standalone = kind in ("video_note", "sticker")  # can't carry a caption
                 if standalone:
-                    await send_text(head + (f"\n\n{text}" if text else ""))
+                    await send_blocks([head, *([""] + quotes(text) if text else [])])
                     caption = None
-                elif len(head) + len(text) + 2 <= 1000:
-                    caption = head + (f"\n\n{text}" if text else "")
+                elif visible_len(head) + len(text) + 4 <= 1000:
+                    caption = head + (f"\n\n{quotes(text)[0]}" if text else "")
                 else:
                     caption = head
                 await bot.send_file(
@@ -332,18 +361,18 @@ async def main() -> None:
                     video_note=(kind == "video_note"),
                 )
                 if not standalone and caption == head and text:
-                    await send_text(text)
+                    await send_blocks(quotes(text))
                 return
             except Exception:
                 log.exception("sending media of %s/%s failed, falling back to text", row["chat_id"], row["msg_id"])
-        lines = [head]
+        blocks = [head]
         if kind:
             note = row["media_note"] or "not saved"
-            lines.append(f"[{kind}: {note}]")
+            blocks.append(f"📎 <i>{esc(kind)}: {esc(note)}</i>")
         if text:
-            lines.append("")
-            lines.append(text)
-        await send_text("\n".join(lines))
+            blocks.append("")
+            blocks.extend(quotes(text))
+        await send_blocks(blocks)
 
     # ---- storing incoming messages
 
@@ -492,9 +521,16 @@ async def main() -> None:
             new_text = msg.raw_text or ""
             if new_text == row["text"]:
                 return
-            await send_text(
-                header("✏️ Edited message", row)
-                + f"\n\nBefore:\n{row['text'] or '(empty)'}\n\nAfter:\n{new_text or '(empty)'}"
+            await send_blocks(
+                [
+                    header("✏️ Edited message", row),
+                    "",
+                    "<b>⏪ Before</b>",
+                    *quotes(row["text"] or "(empty)"),
+                    "",
+                    "<b>⏩ After</b>",
+                    *quotes(new_text or "(empty)"),
+                ]
             )
             db.execute(
                 "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
@@ -533,7 +569,13 @@ async def main() -> None:
                     title = display_name(await user.get_entity(event.chat_id))
                 except Exception:
                     title = str(event.chat_id)
-                await send_text(f"🗑 {unknown} message(s) deleted in {title} (not in the store, so no copy)")
+                await send_blocks(
+                    [
+                        "<b>🗑 Deleted messages</b>",
+                        f"💬 <b>Chat:</b> {esc(title)}",
+                        f"<i>{unknown} message(s) deleted that weren't in the store, so there is no copy.</i>",
+                    ]
+                )
         except Exception:
             log.exception("failed to handle deletion")
 
@@ -553,7 +595,7 @@ async def main() -> None:
 
     dialogs = len(await user.get_dialogs())
     log.info("watching %d dialogs as %s, reports go to user %d via @%s", dialogs, display_name(me), owner_id, bot_me.username)
-    await bot.send_message(owner_id, f"✅ tgwatcher started, watching {dialogs} chats.")
+    await bot.send_message(owner_id, f"<b>✅ tgwatcher started</b>\nWatching {dialogs} chats.")
 
     await asyncio.gather(
         user.run_until_disconnected(),
