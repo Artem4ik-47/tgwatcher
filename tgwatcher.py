@@ -237,8 +237,22 @@ async def main() -> None:
                 "Not logged in. Run `python tgwatcher.py` once in a terminal to log in, "
                 "then start the service."
             )
-        await user.start()
+
+        def ask_phone() -> str:
+            # Telethon's own prompt also accepts a bot token, which logs in as a bot.
+            while True:
+                value = input("Your phone number with country code (e.g. +15551234567): ").strip()
+                if value.startswith("+") and value[1:].replace(" ", "").isdigit():
+                    return value
+                print("That's not a phone number. This login is for your personal account, not the bot.")
+
+        await user.start(phone=ask_phone)
     me = await user.get_me()
+    if me.bot:
+        sys.exit(
+            f"{DATA / 'user.session'} is logged in as a bot, not as you. "
+            "Delete it and run again, then log in with your phone number."
+        )
     owner_id = OWNER_ID or me.id
 
     # --- login (bot)
