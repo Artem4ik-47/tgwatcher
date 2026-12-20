@@ -68,7 +68,13 @@ These steps are for a systemd server (Debian, Ubuntu, Fedora and similar). The r
 
    Wait for the "✅ tgwatcher started" message from your bot, then stop it with Ctrl+C.
 
-   **If the login code never arrives on the VPS** (Telegram sometimes refuses to send codes to server IP addresses), log in on your own computer instead and copy the session over:
+   ### The login code doesn't arrive on the VPS
+
+   This happens on some servers. Telegram treats logins from data-center IP addresses as suspicious and may not send the code at all, or send it where you won't look. Nothing is wrong with tgwatcher or your credentials. Try these in order:
+
+   1. Check the **"Telegram"** chat inside the Telegram app on your phone or computer. By default the code is delivered there, as a message from Telegram, and not by SMS. It can take up to a minute.
+   2. Don't press retry over and over. Too many attempts make Telegram block code requests for hours.
+   3. If nothing arrives, log in on your own computer, where the code does arrive, and copy the session file to the VPS:
 
    ```bash
    # on your computer, in the project folder
@@ -77,7 +83,7 @@ These steps are for a systemd server (Debian, Ubuntu, Fedora and similar). The r
    rm data/user.session                 # never run the same session in two places at once
    ```
 
-   Don't run tgwatcher on both machines at the same time with the same session. Telegram then drops it.
+   Then continue with the next step. Don't run tgwatcher on both machines with the same session at the same time. Telegram then ends the session and you have to log in again. After copying, the VPS shows up as a new device in Telegram's **Settings → Devices**, which is expected.
 
    If it says the bot can't reach you, open your bot in Telegram, press **Start**, and run it again.
 
