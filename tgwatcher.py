@@ -304,8 +304,10 @@ async def main() -> None:
             f"Sent: {fmt_date(row['date'])}"
         )
 
-    async def report_deleted(row) -> None:
-        if row["ttl_seconds"]:
+    async def report_deleted(row, title: str | None = None) -> None:
+        if title:
+            head = header(title, row)
+        elif row["ttl_seconds"]:
             head = header("⏳ Self-destructing media expired", row)
         else:
             head = header("🗑 Deleted message", row)
@@ -379,6 +381,22 @@ async def main() -> None:
                 (chat_id, msg.id),
             )
         db.commit()
+        if result and getattr(msg.media, "ttl_seconds", None):
+            await send_ttl_copy(chat_id, msg.id)
+
+    async def send_ttl_copy(chat_id: int, msg_id: int) -> None:
+        """Send self-destructing media to the owner right after it was saved."""
+        key = (chat_id, msg_id)
+        # Mark it delivered first so the expiry handlers don't send it a second time.
+        db.execute("UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?", key)
+        db.commit()
+        row = db.execute("SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", key).fetchone()
+        try:
+            await report_deleted(row, "⏳ Self-destructing media")
+        except Exception:
+            log.exception("sending self-destructing media %s/%s failed", chat_id, msg_id)
+            db.execute("UPDATE messages SET deleted = 0 WHERE chat_id = ? AND msg_id = ?", key)
+            db.commit()  # the copy will be sent when it expires instead
 
     async def store(msg, event) -> None:
         chat_id = event.chat_id
