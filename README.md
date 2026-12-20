@@ -7,6 +7,7 @@ Each report is two parts: an info card with real headings (a Telegram rich messa
 Telegram never says what a deleted message contained, so tgwatcher saves every message as it arrives (SQLite plus downloaded media) and looks it up when a deletion shows up.
 
 - Self-destructing photos and videos are saved the moment they arrive and sent to you right away as normal media, marked "⏳ Self-destructing media". If that send fails, the copy is sent when the media expires instead.
+- Polls: a deleted poll is sent with its question, options and vote counts. Changes to a poll are reported as "📊 Poll updated": a new, removed or renamed option, a changed question, the poll being closed, and new votes, retracted votes and changed votes. Public polls say who voted. Anonymous polls only report counts. Polls are re-checked every 60 seconds (`POLL_REFRESH_SECONDS`) for 7 days after they were posted, because Telegram doesn't push every change.
 - Per-file media limit: 200 MB (`MEDIA_MAX_MB`). Bigger files are logged as text only.
 - Total media limit: 30 GB (`MEDIA_TOTAL_MAX_GB`). When it's full, the oldest media is deleted first.
 - Messages and media older than 30 days are removed (`RETENTION_DAYS`).

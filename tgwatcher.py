@@ -19,8 +19,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from dotenv import load_dotenv
-from telethon import TelegramClient, events
-from telethon.tl.types import PeerChannel, User
+from telethon import TelegramClient, events, utils
+from telethon.tl.types import MessageMediaPoll, PeerChannel, UpdateMessagePoll, User
 
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
@@ -43,6 +43,8 @@ RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))
 DATA = Path(os.getenv("DATA_DIR", "") or BASE / "data")
 MEDIA_DIR = DATA / "media"
 DOWNLOAD_CONCURRENCY = 3
+POLL_REFRESH_SECONDS = int(os.getenv("POLL_REFRESH_SECONDS", "60"))
+POLL_WATCH_DAYS = 7  # keep re-reading a poll for this long after it was posted
 
 DATA.mkdir(parents=True, exist_ok=True)
 MEDIA_DIR.mkdir(parents=True, exist_ok=True)
@@ -89,6 +91,11 @@ db.executescript(
 )
 if "ttl_seconds" not in {r["name"] for r in db.execute("PRAGMA table_info(messages)")}:
     db.execute("ALTER TABLE messages ADD COLUMN ttl_seconds INTEGER")  # self-destruct timer
+_cols = {r["name"] for r in db.execute("PRAGMA table_info(messages)")}
+for _name, _type in (("poll_id", "INTEGER"), ("poll_json", "TEXT"), ("poll_closed", "INTEGER")):
+    if _name not in _cols:
+        db.execute(f"ALTER TABLE messages ADD COLUMN {_name} {_type}")
+db.execute("CREATE INDEX IF NOT EXISTS idx_poll ON messages (poll_id)")
 db.commit()
 
 
@@ -223,6 +230,110 @@ def human_size(n: int) -> str:
 
 def esc(text) -> str:
     return html.escape(str(text), quote=False)
+
+
+# ----------------------------------------------------------------- polls
+
+
+def _tw(x) -> str:
+    return getattr(x, "text", x) or ""  # TextWithEntities or plain string
+
+
+def build_snapshot(poll, results, old: dict | None) -> dict:
+    """Plain-dict state of a poll. Missing parts of an update fall back to `old`."""
+    old = old or {}
+    if poll is not None:
+        answers = [
+            {
+                "id": a.option.hex(),
+                "text": _tw(a.text),
+                "by": utils.get_peer_id(a.added_by) if getattr(a, "added_by", None) else None,
+            }
+            for a in poll.answers
+        ]
+        question = _tw(poll.question)
+        closed, public = bool(poll.closed), bool(poll.public_voters)
+        multiple, quiz = bool(poll.multiple_choice), bool(poll.quiz)
+    else:
+        answers = old.get("answers", [])
+        question = old.get("question", "")
+        closed, public = old.get("closed", False), old.get("public", False)
+        multiple, quiz = old.get("multiple", False), old.get("quiz", False)
+    votes, voters, total = old.get("votes", {}), old.get("voters", {}), old.get("total", 0)
+    if results is not None and results.results:  # no result rows = hidden, keep what we know
+        votes, voters = {}, {}
+        for r in results.results:
+            votes[r.option.hex()] = r.voters or 0
+            voters[r.option.hex()] = [utils.get_peer_id(v) for v in (r.recent_voters or [])]
+        total = results.total_voters or 0
+    return {
+        "question": question, "answers": answers, "votes": votes, "voters": voters,
+        "total": total, "closed": closed, "public": public, "multiple": multiple, "quiz": quiz,
+    }
+
+
+def poll_text(snap: dict) -> str:
+    kind = "Quiz" if snap["quiz"] else "Poll"
+    lines = [f"📊 {kind}: {snap['question']}"]
+    for a in snap["answers"]:
+        lines.append(f"• {a['text']} — {snap['votes'].get(a['id'], 0)}")
+    lines.append(f"Total voters: {snap['total']}" + (" (closed)" if snap["closed"] else ""))
+    return "\n".join(lines)
+
+
+def diff_snapshots(old: dict, new: dict) -> list[dict]:
+    """What changed between two snapshots, as events (user ids are resolved later)."""
+    ev = []
+    if old["question"] != new["question"]:
+        ev.append({"t": "question", "old": old["question"], "new": new["question"]})
+    if new["closed"] != old["closed"]:
+        ev.append({"t": "closed" if new["closed"] else "reopened"})
+    o_ans = {a["id"]: a for a in old["answers"]}
+    n_ans = {a["id"]: a for a in new["answers"]}
+    for i, a in n_ans.items():
+        if i not in o_ans:
+            ev.append({"t": "added", "text": a["text"], "by": a.get("by")})
+        elif o_ans[i]["text"] != a["text"]:
+            ev.append({"t": "renamed", "old": o_ans[i]["text"], "new": a["text"]})
+    for i, a in o_ans.items():
+        if i not in n_ans:
+            ev.append({"t": "removed", "text": a["text"]})
+    texts = {**{i: a["text"] for i, a in o_ans.items()}, **{i: a["text"] for i, a in n_ans.items()}}
+
+    # who voted for what (public polls list recent voters per option)
+    def choices(snap):
+        out = {}
+        for opt, uids in snap["voters"].items():
+            for uid in uids:
+                out.setdefault(uid, set()).add(opt)
+        return out
+
+    o_ch, n_ch = choices(old), choices(new)
+    named = False
+    for uid in sorted(set(o_ch) | set(n_ch)):
+        before, after = o_ch.get(uid, set()), n_ch.get(uid, set())
+        if before == after:
+            continue
+        named = True
+        names = lambda ids: [texts.get(i, "?") for i in sorted(ids)]
+        if not before:
+            ev.append({"t": "voted", "uid": uid, "opts": names(after)})
+        elif not after:
+            ev.append({"t": "retracted", "uid": uid, "opts": names(before)})
+        else:
+            ev.append({"t": "revoted", "uid": uid, "old": names(before), "new": names(after)})
+    # anonymous polls (or voters we can't see): work from the counts
+    if not named:
+        delta = {i: new["votes"].get(i, 0) - old["votes"].get(i, 0) for i in texts}
+        up = [i for i, d in delta.items() if d > 0]
+        down = [i for i, d in delta.items() if d < 0]
+        if up and down and new["total"] == old["total"]:
+            ev.append({"t": "anon_revote", "old": [texts[i] for i in down], "new": [texts[i] for i in up]})
+        elif new["total"] > old["total"]:
+            ev.append({"t": "anon_vote", "n": new["total"] - old["total"], "opts": [texts[i] for i in up]})
+        elif new["total"] < old["total"]:
+            ev.append({"t": "anon_retract", "n": old["total"] - new["total"], "opts": [texts[i] for i in down]})
+    return ev
 
 
 def chunks(text: str, size: int = 4000):
@@ -373,7 +484,7 @@ async def main() -> None:
         kind = row["media_kind"]
         saved = bool(row["media_path"] and Path(row["media_path"]).exists())
         notes = []
-        if kind:
+        if kind and kind != "poll":
             detail = "copy below" if saved else (row["media_note"] or "not saved")
             notes.append(f"📎 <i>{esc(kind)}: {esc(detail)}</i>")
         await send_card(title, row, notes=tuple(notes))
@@ -451,14 +562,18 @@ async def main() -> None:
                 note = f"{human_size(size)}, not saved (over {human_size(MEDIA_MAX_BYTES)} limit)"
             else:
                 want_download = True
+        elif kind == "poll":
+            pass
         elif kind:
             note = "not downloadable"
+        poll_media = msg.media if isinstance(msg.media, MessageMediaPoll) else None
+        snap = build_snapshot(poll_media.poll, poll_media.results, None) if poll_media else None
         chat_title = display_name(chat) if chat is not None else None
         ttl = getattr(msg.media, "ttl_seconds", None)  # set on self-destructing media
         db.execute(
             "INSERT OR REPLACE INTO messages (chat_id, msg_id, is_channel, sender_id, "
             "sender_name, chat_title, date, text, media_kind, media_note, created_at, "
-            "ttl_seconds) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            "ttl_seconds, poll_id, poll_json, poll_closed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 chat_id,
                 msg.id,
@@ -467,11 +582,14 @@ async def main() -> None:
                 display_name(sender) if sender is not None else None,
                 chat_title,
                 msg.date.astimezone(timezone.utc).isoformat(),
-                msg.raw_text or "",
+                poll_text(snap) if snap else (msg.raw_text or ""),
                 kind,
                 note,
                 now_iso(),
                 ttl,
+                poll_media.poll.id if poll_media else None,
+                json.dumps(snap) if snap else None,
+                int(snap["closed"]) if snap else None,
             ),
         )
         db.commit()
@@ -518,6 +636,9 @@ async def main() -> None:
             ).fetchone()
             if row is None:
                 await store(msg, event)
+                return
+            if isinstance(msg.media, MessageMediaPoll):
+                await apply_poll_update(row, msg.media.poll, msg.media.results)
                 return
             if row["ttl_seconds"] and not row["deleted"] and not msg.media:
                 # Opened and expired: Telegram strips the media instead of deleting the message
@@ -580,6 +701,111 @@ async def main() -> None:
         except Exception:
             log.exception("failed to handle deletion")
 
+    async def uname(uid) -> str:
+        if not uid:
+            return "someone"
+        try:
+            return display_name(await user.get_entity(uid))
+        except Exception:
+            return str(uid)
+
+    async def apply_poll_update(row, poll, results) -> None:
+        if not row["poll_json"]:
+            return
+        old = json.loads(row["poll_json"])
+        new = build_snapshot(poll, results, old)
+        if new == old:
+            return
+        # write first (no await in between) so concurrent updates can't report twice
+        db.execute(
+            "UPDATE messages SET poll_json = ?, text = ?, poll_closed = ? WHERE chat_id = ? AND msg_id = ?",
+            (json.dumps(new), poll_text(new), int(new["closed"]), row["chat_id"], row["msg_id"]),
+        )
+        db.commit()
+        events_ = diff_snapshots(old, new)
+        if not events_:
+            return
+        notes = []
+        for e in events_:
+            t = e["t"]
+            q = lambda v: f"“{esc(v)}”"
+            if t == "question":
+                notes.append(f"✏️ Question changed: {q(e['old'])} → {q(e['new'])}")
+            elif t == "closed":
+                notes.append("🔒 Poll was closed")
+            elif t == "reopened":
+                notes.append("🔓 Poll was reopened")
+            elif t == "added":
+                by = f" by {esc(await uname(e['by']))}" if e["by"] else ""
+                notes.append(f"➕ Option added{by}: {q(e['text'])}")
+            elif t == "removed":
+                notes.append(f"➖ Option removed: {q(e['text'])}")
+            elif t == "renamed":
+                notes.append(f"✏️ Option renamed: {q(e['old'])} → {q(e['new'])}")
+            elif t == "voted":
+                notes.append(f"🗳 {esc(await uname(e['uid']))} voted: {', '.join(map(q, e['opts']))}")
+            elif t == "retracted":
+                notes.append(f"↩️ {esc(await uname(e['uid']))} retracted their vote ({', '.join(map(q, e['opts']))})")
+            elif t == "revoted":
+                notes.append(
+                    f"🔁 {esc(await uname(e['uid']))} changed their vote: "
+                    f"{', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}"
+                )
+            elif t == "anon_revote":
+                notes.append(f"🔁 Someone changed their vote: {', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}")
+            elif t == "anon_vote":
+                notes.append(f"🗳 {e['n']} new vote(s)" + (f": {', '.join(map(q, e['opts']))}" if e["opts"] else ""))
+            elif t == "anon_retract":
+                notes.append(f"↩️ {e['n']} vote(s) retracted" + (f" from {', '.join(map(q, e['opts']))}" if e["opts"] else ""))
+        fresh = db.execute(
+            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", (row["chat_id"], row["msg_id"])
+        ).fetchone()
+        await send_card("📊 Poll updated", fresh, notes=tuple(notes))
+        await send_plain(poll_text(new))
+
+    @user.on(events.Raw(UpdateMessagePoll))
+    async def on_poll_update(update):
+        try:
+            row = db.execute(
+                "SELECT * FROM messages WHERE poll_id = ? AND deleted = 0", (update.poll_id,)
+            ).fetchone()
+            if row:
+                await apply_poll_update(row, update.poll, update.results)
+        except Exception:
+            log.exception("failed to handle poll update")
+
+    async def poll_refresh_loop() -> None:
+        """Telegram doesn't push every poll change, so re-read open polls regularly."""
+        while True:
+            await asyncio.sleep(POLL_REFRESH_SECONDS)
+            try:
+                since = (datetime.now(timezone.utc) - timedelta(days=POLL_WATCH_DAYS)).isoformat()
+                rows = db.execute(
+                    "SELECT chat_id, msg_id FROM messages WHERE poll_id IS NOT NULL "
+                    "AND deleted = 0 AND poll_closed = 0 AND created_at > ?",
+                    (since,),
+                ).fetchall()
+                by_chat: dict[int, list[int]] = {}
+                for r in rows:
+                    by_chat.setdefault(r["chat_id"], []).append(r["msg_id"])
+                for chat_id, ids in by_chat.items():
+                    try:
+                        msgs = await user.get_messages(chat_id, ids=ids)
+                    except Exception as e:
+                        log.debug("poll refresh: chat %s: %s", chat_id, e)
+                        continue
+                    for m in msgs:
+                        if m is None or not isinstance(m.media, MessageMediaPoll):
+                            continue  # deleted: the deletion handler reports it
+                        row = db.execute(
+                            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ? AND deleted = 0",
+                            (chat_id, m.id),
+                        ).fetchone()
+                        if row:
+                            await apply_poll_update(row, m.media.poll, m.media.results)
+            except Exception:
+                log.exception("poll refresh failed")
+
     async def cleanup_loop() -> None:
         while True:
             await asyncio.sleep(6 * 3600)
@@ -602,6 +828,7 @@ async def main() -> None:
         user.run_until_disconnected(),
         bot.run_until_disconnected(),
         cleanup_loop(),
+        poll_refresh_loop(),
     )
 
 
