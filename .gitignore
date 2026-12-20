@@ -6,3 +6,4 @@ data/
 __pycache__/
 claude-code-proxy.sh
 clear_everything.sh
+clear_data.sh
