@@ -2,6 +2,8 @@
 
 Watches all your Telegram chats. When a message is deleted, it sends you the saved copy (text and media) through your own bot. It does the same for edits, with the text before and after.
 
+Each report is two parts: an info card with real headings (a Telegram rich message, Bot API 10.2) followed by the exact copy of the message, with media sent as a normal file. If Telegram rejects the rich message, the card falls back to bold-header formatting and a warning is written to the log.
+
 Telegram never says what a deleted message contained, so tgwatcher saves every message as it arrives (SQLite plus downloaded media) and looks it up when a deletion shows up.
 
 - Self-destructing photos and videos are saved the moment they arrive and sent to you right away as normal media, marked "⏳ Self-destructing media". If that send fails, the copy is sent when the media expires instead.

@@ -8,11 +8,13 @@ Two Telethon clients:
 """
 import asyncio
 import html
+import json
 import logging
 import os
 import sqlite3
-import re
 import sys
+import urllib.error
+import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -223,19 +225,6 @@ def esc(text) -> str:
     return html.escape(str(text), quote=False)
 
 
-def visible_len(markup: str) -> int:
-    return len(html.unescape(re.sub(r"<[^>]+>", "", markup)))
-
-
-def quotes(text: str, size: int = 3000) -> list[str]:
-    """Message text as one or more <blockquote> blocks (long ones are collapsible)."""
-    out = []
-    for part in chunks(text, size):
-        tag = "<blockquote expandable>" if len(part) > 400 else "<blockquote>"
-        out.append(f"{tag}{esc(part)}</blockquote>")
-    return out
-
-
 def chunks(text: str, size: int = 4000):
     for i in range(0, len(text), size):
         yield text[i : i + size]
@@ -245,7 +234,6 @@ def chunks(text: str, size: int = 4000):
 
 
 async def main() -> None:
-    global reserved_bytes
     user = TelegramClient(str(DATA / "user"), API_ID, API_HASH)
     bot = TelegramClient(str(DATA / "bot"), API_ID, API_HASH)
     bot.parse_mode = "html"  # every piece of user content below goes through esc()
@@ -311,68 +299,85 @@ async def main() -> None:
 
     # ---- sending reports
 
-    async def send_blocks(blocks: list[str]) -> None:
-        """Send HTML blocks, packed into as few messages as fit under Telegram's limit."""
-        messages, current = [], ""
-        for block in blocks:
-            if current and len(current) + len(block) + 1 > 3800:
-                messages.append(current)
-                current = ""
-            current = f"{current}\n{block}" if current else block
-        if current:
-            messages.append(current)
-        for m in messages:
-            await bot.send_message(owner_id, m, link_preview=False)
-
-    def header(title: str, row) -> str:
-        # `title` is a fixed string from this file; everything from `row` is escaped
-        return (
-            f"<b>{title}</b>\n"
-            f"💬 <b>Chat:</b> {esc(row['chat_title'] or row['chat_id'])}\n"
-            f"👤 <b>From:</b> {esc(row['sender_name'] or row['sender_id'])}\n"
-            f"🕒 <b>Sent:</b> {esc(fmt_date(row['date']))}"
+    def _post_rich(payload: dict) -> None:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/sendRichMessage",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
         )
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
 
-    async def report_deleted(row, title: str | None = None) -> None:
-        if title:
-            head = header(title, row)
-        elif row["ttl_seconds"]:
-            head = header("⏳ Self-destructing media expired", row)
-        else:
-            head = header("🗑 Deleted message", row)
+    async def send_info(rich_html: str, fallback_html: str) -> None:
+        """Info card as a rich message (real <h2> headings); classic HTML if that fails."""
+        try:
+            await asyncio.to_thread(
+                _post_rich, {"chat_id": owner_id, "rich_message": {"html": rich_html}}
+            )
+        except Exception as e:
+            log.warning("rich message failed (%s), using classic formatting", e)
+            await bot.send_message(owner_id, fallback_html, link_preview=False)
+
+    async def send_plain(text: str) -> None:
+        for part in chunks(text):
+            await bot.send_message(owner_id, part, parse_mode=None, link_preview=False)
+
+    async def send_card(title: str, row=None, notes: tuple[str, ...] = ()) -> None:
+        """`title` and `notes` are trusted markup from this file; the row fields are escaped."""
+        rich = [f"<h2>{title}</h2>"]
+        classic = [f"<b>{title}</b>"]
+        fields = []
+        if row is not None:
+            fields = [
+                ("💬", "Chat", row["chat_title"] or row["chat_id"]),
+                ("👤", "From", row["sender_name"] or row["sender_id"]),
+                ("🕒", "Sent", fmt_date(row["date"])),
+            ]
+        for icon, label, value in fields:
+            rich.append(f"<p><b>{icon} {label}:</b> {esc(value)}</p>")
+            classic.append(f"{icon} <b>{label}:</b> {esc(value)}")
+        for note in notes:
+            rich.append(f"<p>{note}</p>")
+            classic.append(note)
+        await send_info("".join(rich), "\n".join(classic))
+
+    async def send_copy(row) -> None:
+        """The exact message: media as a normal file, text unformatted."""
         text = row["text"] or ""
-        path = row["media_path"]
-        kind = row["media_kind"]
+        path, kind = row["media_path"], row["media_kind"]
         if path and Path(path).exists():
             try:
-                standalone = kind in ("video_note", "sticker")  # can't carry a caption
-                if standalone:
-                    await send_blocks([head, *([""] + quotes(text) if text else [])])
-                    caption = None
-                elif visible_len(head) + len(text) + 4 <= 1000:
-                    caption = head + (f"\n\n{quotes(text)[0]}" if text else "")
-                else:
-                    caption = head
+                no_caption = kind in ("video_note", "sticker")
+                caption = text if text and not no_caption and len(text) <= 1000 else None
                 await bot.send_file(
                     owner_id,
                     path,
                     caption=caption,
+                    parse_mode=None,
                     voice_note=(kind == "voice"),
                     video_note=(kind == "video_note"),
                 )
-                if not standalone and caption == head and text:
-                    await send_blocks(quotes(text))
+                if text and caption is None:
+                    await send_plain(text)
                 return
             except Exception:
-                log.exception("sending media of %s/%s failed, falling back to text", row["chat_id"], row["msg_id"])
-        blocks = [head]
-        if kind:
-            note = row["media_note"] or "not saved"
-            blocks.append(f"📎 <i>{esc(kind)}: {esc(note)}</i>")
+                log.exception("sending media of %s/%s failed", row["chat_id"], row["msg_id"])
         if text:
-            blocks.append("")
-            blocks.extend(quotes(text))
-        await send_blocks(blocks)
+            await send_plain(text)
+
+    async def report_deleted(row, title: str | None = None) -> None:
+        if not title:
+            title = "⏳ Self-destructing media expired" if row["ttl_seconds"] else "🗑 Deleted message"
+        kind = row["media_kind"]
+        saved = bool(row["media_path"] and Path(row["media_path"]).exists())
+        notes = []
+        if kind:
+            detail = "copy below" if saved else (row["media_note"] or "not saved")
+            notes.append(f"📎 <i>{esc(kind)}: {esc(detail)}</i>")
+        await send_card(title, row, notes=tuple(notes))
+        await send_copy(row)
 
     # ---- storing incoming messages
 
@@ -521,17 +526,13 @@ async def main() -> None:
             new_text = msg.raw_text or ""
             if new_text == row["text"]:
                 return
-            await send_blocks(
-                [
-                    header("✏️ Edited message", row),
-                    "",
-                    "<b>⏪ Before</b>",
-                    *quotes(row["text"] or "(empty)"),
-                    "",
-                    "<b>⏩ After</b>",
-                    *quotes(new_text or "(empty)"),
-                ]
+            await send_card(
+                "✏️ Edited message",
+                row,
+                notes=("<i>The text before the edit is the first message below, the text after it is the second.</i>",),
             )
+            await send_plain(row["text"] or "(empty)")
+            await send_plain(new_text or "(empty)")
             db.execute(
                 "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
                 (chat_id, msg.id, row["text"], new_text, now_iso()),
@@ -569,12 +570,12 @@ async def main() -> None:
                     title = display_name(await user.get_entity(event.chat_id))
                 except Exception:
                     title = str(event.chat_id)
-                await send_blocks(
-                    [
-                        "<b>🗑 Deleted messages</b>",
-                        f"💬 <b>Chat:</b> {esc(title)}",
+                await send_card(
+                    "🗑 Deleted messages",
+                    notes=(
+                        f"<b>💬 Chat:</b> {esc(title)}",
                         f"<i>{unknown} message(s) deleted that weren't in the store, so there is no copy.</i>",
-                    ]
+                    ),
                 )
         except Exception:
             log.exception("failed to handle deletion")
@@ -595,7 +596,7 @@ async def main() -> None:
 
     dialogs = len(await user.get_dialogs())
     log.info("watching %d dialogs as %s, reports go to user %d via @%s", dialogs, display_name(me), owner_id, bot_me.username)
-    await bot.send_message(owner_id, f"<b>✅ tgwatcher started</b>\nWatching {dialogs} chats.")
+    await send_card("✅ tgwatcher started", notes=(f"Watching {dialogs} chats.",))
 
     await asyncio.gather(
         user.run_until_disconnected(),
