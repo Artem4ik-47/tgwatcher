@@ -68,7 +68,16 @@ These steps are for a systemd server (Debian, Ubuntu, Fedora and similar). The r
 
    Wait for the "✅ tgwatcher started" message from your bot, then stop it with Ctrl+C.
 
-   You can also log in on your own computer and copy `data/user.session` and `data/bot.session` into `~/tgwatcher/data/` on the VPS.
+   **If the login code never arrives on the VPS** (Telegram sometimes refuses to send codes to server IP addresses), log in on your own computer instead and copy the session over:
+
+   ```bash
+   # on your computer, in the project folder
+   .venv/bin/python tgwatcher.py        # log in, wait for "✅ tgwatcher started", press Ctrl+C
+   scp data/user.session USER@VPS:tgwatcher/data/
+   rm data/user.session                 # never run the same session in two places at once
+   ```
+
+   Don't run tgwatcher on both machines at the same time with the same session. Telegram then drops it.
 
    If it says the bot can't reach you, open your bot in Telegram, press **Start**, and run it again.
 
