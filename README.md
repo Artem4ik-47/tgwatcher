@@ -25,32 +25,9 @@ Two Telegram clients run in one process:
 
 ## Deploy on a VPS
 
-These steps are for Debian or Ubuntu with systemd. The repo uses SHA-256 object hashes, so you need **git 2.42 or newer**. Check with `git --version`.
+The code is copied to the server with `rsync`, so the repo can stay private and the server needs no GitHub access. The steps assume a systemd server (Debian, Ubuntu, Fedora and similar). Replace `USER@VPS` with your login, for example `root@1.2.3.4` or an SSH alias.
 
-1. Install the prerequisites.
-
-   ```bash
-   sudo apt update && sudo apt install -y git python3 python3-venv
-   ```
-
-2. Clone the repo. The unit file expects `~/tgwatcher`.
-
-   ```bash
-   cd ~
-   git clone git@github.com:Artem4ik-47/tgwatcher.git
-   cd tgwatcher
-   ```
-
-   The VPS needs an SSH key that can read the repo, or use the HTTPS URL for a public repo.
-
-3. Create the virtualenv and install the dependencies.
-
-   ```bash
-   python3 -m venv .venv
-   .venv/bin/pip install -r requirements.txt
-   ```
-
-4. Create the config.
+1. **On your computer**, fill in the config in the project folder.
 
    ```bash
    cp .env.example .env
@@ -59,7 +36,40 @@ These steps are for Debian or Ubuntu with systemd. The repo uses SHA-256 object 
 
    Set `API_ID`, `API_HASH` (from https://my.telegram.org) and `BOT_TOKEN` (from @BotFather). The rest can stay as it is.
 
-5. Log in once, in the foreground. It asks for your phone number, the login code and your 2FA password if you have one. Sessions are saved in `data/`.
+2. **On the VPS**, install Python.
+
+   ```bash
+   # Debian / Ubuntu
+   sudo apt update && sudo apt install -y python3 python3-venv rsync
+   # Fedora
+   sudo dnf install -y python3 rsync
+   ```
+
+3. **On your computer**, copy the files to `~/tgwatcher` on the VPS. This includes your `.env`, which travels over SSH. It skips local data, sessions and the virtualenv.
+
+   ```bash
+   rsync -av --exclude '.git' --exclude '.venv' --exclude 'data' \
+         --exclude '__pycache__' --exclude '*.session*' \
+         ./ USER@VPS:tgwatcher/
+   ```
+
+   Run it from the project folder. Without `rsync`, use `tar` instead:
+
+   ```bash
+   tar --exclude=.git --exclude=.venv --exclude=data --exclude=__pycache__ --exclude='*.session*' -czf - . \
+     | ssh USER@VPS 'mkdir -p tgwatcher && tar -xzf - -C tgwatcher'
+   ```
+
+4. **On the VPS**, create the virtualenv and install the dependencies.
+
+   ```bash
+   cd ~/tgwatcher
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   chmod 600 .env
+   ```
+
+5. **On the VPS**, log in once in the foreground. It asks for your phone number with country code, the login code Telegram sends you and your 2FA password if you have one. Type your phone number, not the bot token. The sessions are saved in `data/`.
 
    ```bash
    .venv/bin/python tgwatcher.py
@@ -67,11 +77,9 @@ These steps are for Debian or Ubuntu with systemd. The repo uses SHA-256 object 
 
    Wait for the "✅ tgwatcher started" message from your bot, then stop it with Ctrl+C.
 
-   You can also log in on your own computer and copy `data/user.session` and `data/bot.session` into `~/tgwatcher/data/` on the VPS.
-
    If it says the bot can't reach you, open your bot in Telegram, press **Start**, and run it again.
 
-6. Install the service so it runs in the background and survives reboots.
+6. **On the VPS**, install the service so it runs in the background and survives reboots.
 
    ```bash
    mkdir -p ~/.config/systemd/user
@@ -92,11 +100,10 @@ These steps are for Debian or Ubuntu with systemd. The repo uses SHA-256 object 
 
 ## Update
 
+Run the same `rsync` command from step 3 on your computer. It never touches `data/` or the sessions on the server. Then restart:
+
 ```bash
-cd ~/tgwatcher
-git pull
-.venv/bin/pip install -r requirements.txt
-systemctl --user restart tgwatcher
+ssh USER@VPS 'cd ~/tgwatcher && .venv/bin/pip install -q -r requirements.txt && systemctl --user restart tgwatcher'
 ```
 
 ## Run locally
