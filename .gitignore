@@ -5,3 +5,4 @@ data/
 .venv/
 __pycache__/
 claude-code-proxy.sh
+clear_everything.sh
