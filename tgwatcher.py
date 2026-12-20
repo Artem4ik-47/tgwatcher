@@ -1,0 +1,511 @@
+#!/usr/bin/env python3
+"""tgwatcher: keeps a copy of your Telegram messages and sends you the copy
+(through your own bot) when a message is deleted or edited.
+
+Two Telethon clients:
+  * user client: logs in as your account, sees all your chats
+  * bot client:  uses the bot token, sends the reports to you
+"""
+import asyncio
+import logging
+import os
+import sqlite3
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from dotenv import load_dotenv
+from telethon import TelegramClient, events
+from telethon.tl.types import PeerChannel, User
+
+BASE = Path(__file__).resolve().parent
+load_dotenv(BASE / ".env")
+
+
+def need(name: str) -> str:
+    value = os.getenv(name, "").strip()
+    if not value:
+        sys.exit(f"Missing {name}. Copy .env.example to .env and fill it in.")
+    return value
+
+
+API_ID = int(need("API_ID"))
+API_HASH = need("API_HASH")
+BOT_TOKEN = need("BOT_TOKEN")
+OWNER_ID = int(os.getenv("OWNER_ID", "").strip() or 0)  # 0 = the logged-in account
+MEDIA_MAX_BYTES = int(float(os.getenv("MEDIA_MAX_MB", "200")) * 1024**2)
+MEDIA_TOTAL_MAX_BYTES = int(float(os.getenv("MEDIA_TOTAL_MAX_GB", "30")) * 1024**3)
+RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))
+DATA = Path(os.getenv("DATA_DIR", "") or BASE / "data")
+MEDIA_DIR = DATA / "media"
+DOWNLOAD_CONCURRENCY = 3
+
+DATA.mkdir(parents=True, exist_ok=True)
+MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+
+logging.basicConfig(
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO
+)
+logging.getLogger("telethon").setLevel(logging.WARNING)
+log = logging.getLogger("tgwatcher")
+
+# ----------------------------------------------------------------- storage
+
+db = sqlite3.connect(DATA / "messages.db")
+db.row_factory = sqlite3.Row
+db.executescript(
+    """
+    CREATE TABLE IF NOT EXISTS messages (
+        chat_id     INTEGER NOT NULL,
+        msg_id      INTEGER NOT NULL,
+        is_channel  INTEGER NOT NULL,
+        sender_id   INTEGER,
+        sender_name TEXT,
+        chat_title  TEXT,
+        date        TEXT NOT NULL,
+        text        TEXT NOT NULL DEFAULT '',
+        media_kind  TEXT,
+        media_path  TEXT,
+        media_size  INTEGER NOT NULL DEFAULT 0,
+        media_note  TEXT,
+        deleted     INTEGER NOT NULL DEFAULT 0,
+        created_at  TEXT NOT NULL,
+        PRIMARY KEY (chat_id, msg_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_msg_id ON messages (msg_id, is_channel);
+    CREATE INDEX IF NOT EXISTS idx_created ON messages (created_at);
+    CREATE TABLE IF NOT EXISTS edits (
+        chat_id  INTEGER NOT NULL,
+        msg_id   INTEGER NOT NULL,
+        old_text TEXT,
+        new_text TEXT,
+        ts       TEXT NOT NULL
+    );
+    """
+)
+db.commit()
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def fmt_date(iso: str) -> str:
+    return datetime.fromisoformat(iso).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def remove_media_file(path: str | None) -> None:
+    if not path:
+        return
+    p = Path(path)
+    try:
+        p.unlink(missing_ok=True)
+        for parent in (p.parent, p.parent.parent):  # message dir, chat dir
+            if parent != MEDIA_DIR and parent.is_relative_to(MEDIA_DIR):
+                parent.rmdir()
+    except OSError:
+        pass  # directory not empty, or already gone
+
+
+reserved_bytes = 0  # bytes of downloads currently in flight
+
+
+def stored_media_bytes() -> int:
+    row = db.execute(
+        "SELECT COALESCE(SUM(media_size), 0) FROM messages WHERE media_path IS NOT NULL"
+    ).fetchone()
+    return int(row[0])
+
+
+def ensure_space(size: int) -> None:
+    """Evict the oldest media until `size` more bytes fit under the total cap."""
+    total = stored_media_bytes() + reserved_bytes
+    while total + size > MEDIA_TOTAL_MAX_BYTES:
+        row = db.execute(
+            "SELECT chat_id, msg_id, media_path, media_size FROM messages "
+            "WHERE media_path IS NOT NULL ORDER BY created_at LIMIT 1"
+        ).fetchone()
+        if row is None:
+            break
+        remove_media_file(row["media_path"])
+        db.execute(
+            "UPDATE messages SET media_path = NULL, media_size = 0, "
+            "media_note = 'media evicted (storage cap)' WHERE chat_id = ? AND msg_id = ?",
+            (row["chat_id"], row["msg_id"]),
+        )
+        db.commit()
+        total -= row["media_size"]
+        log.info("evicted media of %s/%s to stay under the cap", row["chat_id"], row["msg_id"])
+
+
+def rescan_media() -> None:
+    """At startup: make the DB agree with what is really on disk."""
+    for row in db.execute(
+        "SELECT chat_id, msg_id, media_path FROM messages WHERE media_path IS NOT NULL"
+    ).fetchall():
+        p = Path(row["media_path"])
+        if p.exists():
+            db.execute(
+                "UPDATE messages SET media_size = ? WHERE chat_id = ? AND msg_id = ?",
+                (p.stat().st_size, row["chat_id"], row["msg_id"]),
+            )
+        else:
+            db.execute(
+                "UPDATE messages SET media_path = NULL, media_size = 0, "
+                "media_note = 'media file missing' WHERE chat_id = ? AND msg_id = ?",
+                (row["chat_id"], row["msg_id"]),
+            )
+    db.commit()
+    ensure_space(0)
+
+
+def cleanup_old() -> None:
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=RETENTION_DAYS)).isoformat()
+    rows = db.execute(
+        "SELECT chat_id, msg_id, media_path FROM messages WHERE created_at < ?", (cutoff,)
+    ).fetchall()
+    for row in rows:
+        remove_media_file(row["media_path"])
+    db.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
+    db.execute("DELETE FROM edits WHERE ts < ?", (cutoff,))
+    db.commit()
+    if rows:
+        log.info("cleanup: removed %d messages older than %d days", len(rows), RETENTION_DAYS)
+
+
+# ----------------------------------------------------------------- helpers
+
+
+def display_name(ent) -> str:
+    if ent is None:
+        return "unknown"
+    if isinstance(ent, User):
+        name = " ".join(p for p in (ent.first_name, ent.last_name) if p) or "deleted account"
+        return f"{name} (@{ent.username})" if ent.username else name
+    return getattr(ent, "title", None) or "unknown"
+
+
+def media_kind(m) -> str | None:
+    if m.photo:
+        return "photo"
+    if m.voice:
+        return "voice"
+    if m.video_note:
+        return "video_note"
+    if m.sticker:
+        return "sticker"
+    if m.gif:
+        return "gif"
+    if m.video:
+        return "video"
+    if m.audio:
+        return "audio"
+    if m.document:
+        return "file"
+    if m.media:
+        return type(m.media).__name__.replace("MessageMedia", "").lower() or "media"
+    return None
+
+
+def human_size(n: int) -> str:
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n} B"
+
+
+def chunks(text: str, size: int = 4000):
+    for i in range(0, len(text), size):
+        yield text[i : i + size]
+
+
+# ----------------------------------------------------------------- app
+
+
+async def main() -> None:
+    global reserved_bytes
+    user = TelegramClient(str(DATA / "user"), API_ID, API_HASH)
+    bot = TelegramClient(str(DATA / "bot"), API_ID, API_HASH)
+    bot.parse_mode = None  # send user content as plain text
+
+    # --- login (user): interactive the first time only
+    await user.connect()
+    if not await user.is_user_authorized():
+        if not sys.stdin.isatty():
+            sys.exit(
+                "Not logged in. Run `python tgwatcher.py` once in a terminal to log in, "
+                "then start the service."
+            )
+        await user.start()
+    me = await user.get_me()
+    owner_id = OWNER_ID or me.id
+
+    # --- login (bot)
+    await bot.start(bot_token=BOT_TOKEN)
+    bot_me = await bot.get_me()
+
+    @bot.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
+    async def on_bot_message(event):
+        # Any message from the owner also lets the bot cache the owner's access hash.
+        if event.sender_id == owner_id and (event.raw_text or "").startswith("/start"):
+            await event.respond("tgwatcher is watching your chats.")
+
+    async def owner_reachable() -> bool:
+        try:
+            await bot.get_input_entity(owner_id)
+            return True
+        except ValueError:
+            return False
+
+    if not await owner_reachable():
+        log.info("bot doesn't know the owner yet, sending /start to it from the user account")
+        await user.send_message(bot_me.username, "/start")
+        for _ in range(20):
+            await asyncio.sleep(0.5)
+            if await owner_reachable():
+                break
+        else:
+            sys.exit(f"Bot can't reach you. Open @{bot_me.username} in Telegram and press Start.")
+
+    rescan_media()
+    cleanup_old()
+
+    sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
+    pending: dict[tuple[int, int], asyncio.Task] = {}
+
+    # ---- sending reports
+
+    async def send_text(text: str) -> None:
+        for part in chunks(text):
+            await bot.send_message(owner_id, part, link_preview=False)
+
+    def header(title: str, row) -> str:
+        return (
+            f"{title}\n"
+            f"Chat: {row['chat_title'] or row['chat_id']}\n"
+            f"From: {row['sender_name'] or row['sender_id']}\n"
+            f"Sent: {fmt_date(row['date'])}"
+        )
+
+    async def report_deleted(row) -> None:
+        head = header("🗑 Deleted message", row)
+        text = row["text"] or ""
+        path = row["media_path"]
+        kind = row["media_kind"]
+        if path and Path(path).exists():
+            try:
+                standalone = kind in ("video_note", "sticker")  # can't carry a caption
+                if standalone:
+                    await send_text(head + (f"\n\n{text}" if text else ""))
+                    caption = None
+                elif len(head) + len(text) + 2 <= 1000:
+                    caption = head + (f"\n\n{text}" if text else "")
+                else:
+                    caption = head
+                await bot.send_file(
+                    owner_id,
+                    path,
+                    caption=caption,
+                    voice_note=(kind == "voice"),
+                    video_note=(kind == "video_note"),
+                )
+                if not standalone and caption == head and text:
+                    await send_text(text)
+                return
+            except Exception:
+                log.exception("sending media of %s/%s failed, falling back to text", row["chat_id"], row["msg_id"])
+        lines = [head]
+        if kind:
+            note = row["media_note"] or "not saved"
+            lines.append(f"[{kind}: {note}]")
+        if text:
+            lines.append("")
+            lines.append(text)
+        await send_text("\n".join(lines))
+
+    # ---- storing incoming messages
+
+    async def download(msg, chat_id: int, size: int) -> None:
+        global reserved_bytes
+        async with sem:
+            ensure_space(size)
+            reserved_bytes += size
+            try:
+                target = MEDIA_DIR / str(chat_id) / str(msg.id)
+                target.mkdir(parents=True, exist_ok=True)
+                # trailing separator: Telethon keeps the original file name
+                result = await msg.download_media(file=str(target) + os.sep)
+            except Exception:
+                log.exception("download failed for %s/%s", chat_id, msg.id)
+                remove_media_file(str(target / "x"))
+                return
+            finally:
+                reserved_bytes -= size
+                pending.pop((chat_id, msg.id), None)
+            if result:
+                db.execute(
+                    "UPDATE messages SET media_path = ?, media_size = ? "
+                    "WHERE chat_id = ? AND msg_id = ?",
+                    (str(result), os.path.getsize(result), chat_id, msg.id),
+                )
+                db.commit()
+
+    async def store(msg, event) -> None:
+        chat_id = event.chat_id
+        if chat_id == bot_me.id:
+            return  # the bot's own chat with you
+        try:
+            sender = await msg.get_sender()
+            chat = await msg.get_chat()
+        except Exception:
+            sender = chat = None
+        kind = media_kind(msg)
+        note = None
+        want_download = False
+        size = 0
+        if kind and (msg.photo or msg.document):
+            size = (msg.file.size if msg.file and msg.file.size else 0)
+            if size > MEDIA_MAX_BYTES:
+                note = f"{human_size(size)}, not saved (over {human_size(MEDIA_MAX_BYTES)} limit)"
+            else:
+                want_download = True
+        elif kind:
+            note = "not downloadable"
+        chat_title = display_name(chat) if chat is not None else None
+        db.execute(
+            "INSERT OR REPLACE INTO messages (chat_id, msg_id, is_channel, sender_id, "
+            "sender_name, chat_title, date, text, media_kind, media_note, created_at) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                chat_id,
+                msg.id,
+                int(isinstance(msg.peer_id, PeerChannel)),
+                msg.sender_id,
+                display_name(sender) if sender is not None else None,
+                chat_title,
+                msg.date.astimezone(timezone.utc).isoformat(),
+                msg.raw_text or "",
+                kind,
+                note,
+                now_iso(),
+            ),
+        )
+        db.commit()
+        if want_download:
+            task = asyncio.create_task(download(msg, chat_id, size))
+            pending[(chat_id, msg.id)] = task
+
+    @user.on(events.NewMessage())
+    async def on_new(event):
+        try:
+            await store(event.message, event)
+        except Exception:
+            log.exception("failed to store message")
+
+    @user.on(events.MessageEdited())
+    async def on_edit(event):
+        try:
+            msg = event.message
+            chat_id = event.chat_id
+            if chat_id == bot_me.id:
+                return
+            row = db.execute(
+                "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", (chat_id, msg.id)
+            ).fetchone()
+            if row is None:
+                await store(msg, event)
+                return
+            new_text = msg.raw_text or ""
+            if new_text == row["text"]:
+                return
+            await send_text(
+                header("✏️ Edited message", row)
+                + f"\n\nBefore:\n{row['text'] or '(empty)'}\n\nAfter:\n{new_text or '(empty)'}"
+            )
+            db.execute(
+                "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
+                (chat_id, msg.id, row["text"], new_text, now_iso()),
+            )
+            db.execute(
+                "UPDATE messages SET text = ? WHERE chat_id = ? AND msg_id = ?",
+                (new_text, chat_id, msg.id),
+            )
+            db.commit()
+        except Exception:
+            log.exception("failed to handle edit")
+
+    @user.on(events.MessageDeleted())
+    async def on_delete(event):
+        try:
+            unknown = 0
+            for msg_id in event.deleted_ids:
+                if event.chat_id is not None:  # channels / supergroups
+                    rows = db.execute(
+                        "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ? AND deleted = 0",
+                        (event.chat_id, msg_id),
+                    ).fetchall()
+                else:  # private chats / basic groups: ids are unique per account
+                    rows = db.execute(
+                        "SELECT * FROM messages WHERE msg_id = ? AND is_channel = 0 AND deleted = 0",
+                        (msg_id,),
+                    ).fetchall()
+                if not rows:
+                    unknown += 1
+                    continue
+                for row in rows:
+                    task = pending.get((row["chat_id"], row["msg_id"]))
+                    if task:  # media still downloading: let it finish first
+                        try:
+                            await asyncio.wait_for(asyncio.shield(task), 300)
+                        except Exception:
+                            pass
+                        row = db.execute(
+                            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?",
+                            (row["chat_id"], row["msg_id"]),
+                        ).fetchone()
+                    await report_deleted(row)
+                    db.execute(
+                        "UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?",
+                        (row["chat_id"], row["msg_id"]),
+                    )
+                    db.commit()
+            if unknown and event.chat_id is not None:
+                try:
+                    title = display_name(await user.get_entity(event.chat_id))
+                except Exception:
+                    title = str(event.chat_id)
+                await send_text(f"🗑 {unknown} message(s) deleted in {title} (not in the store, so no copy)")
+        except Exception:
+            log.exception("failed to handle deletion")
+
+    async def cleanup_loop() -> None:
+        while True:
+            await asyncio.sleep(6 * 3600)
+            try:
+                cleanup_old()
+                ensure_space(0)
+            except Exception:
+                log.exception("cleanup failed")
+
+    try:
+        await user.catch_up()  # pick up deletions/edits that happened while offline
+    except Exception:
+        log.exception("catch_up failed (continuing)")
+
+    dialogs = len(await user.get_dialogs())
+    log.info("watching %d dialogs as %s, reports go to user %d via @%s", dialogs, display_name(me), owner_id, bot_me.username)
+    await bot.send_message(owner_id, f"✅ tgwatcher started, watching {dialogs} chats.")
+
+    await asyncio.gather(
+        user.run_until_disconnected(),
+        bot.run_until_disconnected(),
+        cleanup_loop(),
+    )
+
+
+if __name__ == "__main__":
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

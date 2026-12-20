@@ -1,0 +1,14 @@
+[Unit]
+Description=tgwatcher (Telegram deleted/edited message saver)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Assumes the repo is cloned to ~/tgwatcher
+WorkingDirectory=%h/tgwatcher
+ExecStart=%h/tgwatcher/.venv/bin/python %h/tgwatcher/tgwatcher.py
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=default.target

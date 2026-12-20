@@ -1,0 +1,118 @@
+# tgwatcher
+
+Watches all your Telegram chats. When a message is deleted, it sends you the saved copy (text and media) through your own bot. It does the same for edits, with the text before and after.
+
+Telegram never says what a deleted message contained, so tgwatcher saves every message as it arrives (SQLite plus downloaded media) and looks it up when a deletion shows up.
+
+- Per-file media limit: 200 MB (`MEDIA_MAX_MB`). Bigger files are logged as text only.
+- Total media limit: 30 GB (`MEDIA_TOTAL_MAX_GB`). When it's full, the oldest media is deleted first.
+- Messages and media older than 30 days are removed (`RETENTION_DAYS`).
+- Secret chats can't be watched. Deletions that happen while tgwatcher is off are only caught if Telegram replays them on reconnect.
+
+## How it works
+
+Two Telegram clients run in one process:
+
+- a **user client** logged in as your account with `API_ID` and `API_HASH`. It sees all your chats.
+- a **bot client** using `BOT_TOKEN`. It sends the reports to you.
+
+## Deploy on a VPS
+
+These steps are for Debian or Ubuntu with systemd. The repo uses SHA-256 object hashes, so you need **git 2.42 or newer**. Check with `git --version`.
+
+1. Install the prerequisites.
+
+   ```bash
+   sudo apt update && sudo apt install -y git python3 python3-venv
+   ```
+
+2. Clone the repo. The unit file expects `~/tgwatcher`.
+
+   ```bash
+   cd ~
+   git clone git@github.com:Artem4ik-47/tgwatcher.git
+   cd tgwatcher
+   ```
+
+   The VPS needs an SSH key that can read the repo, or use the HTTPS URL for a public repo.
+
+3. Create the virtualenv and install the dependencies.
+
+   ```bash
+   python3 -m venv .venv
+   .venv/bin/pip install -r requirements.txt
+   ```
+
+4. Create the config.
+
+   ```bash
+   cp .env.example .env
+   nano .env
+   ```
+
+   Set `API_ID`, `API_HASH` (from https://my.telegram.org) and `BOT_TOKEN` (from @BotFather). The rest can stay as it is.
+
+5. Log in once, in the foreground. It asks for your phone number, the login code and your 2FA password if you have one. Sessions are saved in `data/`.
+
+   ```bash
+   .venv/bin/python tgwatcher.py
+   ```
+
+   Wait for the "✅ tgwatcher started" message from your bot, then stop it with Ctrl+C.
+
+   You can also log in on your own computer and copy `data/user.session` and `data/bot.session` into `~/tgwatcher/data/` on the VPS.
+
+   If it says the bot can't reach you, open your bot in Telegram, press **Start**, and run it again.
+
+6. Install the service so it runs in the background and survives reboots.
+
+   ```bash
+   mkdir -p ~/.config/systemd/user
+   cp tgwatcher.service ~/.config/systemd/user/
+   systemctl --user daemon-reload
+   systemctl --user enable --now tgwatcher
+   loginctl enable-linger "$USER"   # keep it running after you log out
+   ```
+
+7. Check that it works.
+
+   ```bash
+   systemctl --user status tgwatcher
+   journalctl --user -u tgwatcher -f
+   ```
+
+   Then send yourself a message from another account, delete it, and the copy should arrive from the bot.
+
+## Update
+
+```bash
+cd ~/tgwatcher
+git pull
+.venv/bin/pip install -r requirements.txt
+systemctl --user restart tgwatcher
+```
+
+## Run locally
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+cp .env.example .env   # fill it in
+.venv/bin/python tgwatcher.py
+```
+
+## Files and backups
+
+| Path | What it is |
+| --- | --- |
+| `.env` | Your secrets. Never committed. |
+| `data/user.session` | Your logged-in Telegram session. Treat it like a password. |
+| `data/bot.session` | The bot session. |
+| `data/messages.db` | Saved messages and edit history. |
+| `data/media/` | Saved media, in `<chat id>/<message id>/` folders. |
+
+Back up `data/` if you want to keep the history. Keep `.env` and `data/` private. Anyone with `user.session` has access to your account.
+
+## Security
+
+If your bot token or API hash was ever posted anywhere public, revoke the token in @BotFather (`/revoke`) and put the new one in `.env`.
