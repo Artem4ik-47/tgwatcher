@@ -84,6 +84,15 @@ db.executescript(
     );
     CREATE INDEX IF NOT EXISTS idx_msg_id ON messages (msg_id, is_channel);
     CREATE INDEX IF NOT EXISTS idx_created ON messages (created_at);
+    CREATE TABLE IF NOT EXISTS poll_events (
+        chat_id INTEGER NOT NULL,
+        msg_id  INTEGER NOT NULL,
+        ts      TEXT NOT NULL,
+        kind    TEXT NOT NULL,
+        text    TEXT NOT NULL,
+        state   TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_poll_events ON poll_events (chat_id, msg_id);
     CREATE TABLE IF NOT EXISTS edits (
         chat_id  INTEGER NOT NULL,
         msg_id   INTEGER NOT NULL,
@@ -192,6 +201,7 @@ def cleanup_old() -> None:
         remove_media_file(row["media_path"])
     db.execute("DELETE FROM messages WHERE created_at < ?", (cutoff,))
     db.execute("DELETE FROM edits WHERE ts < ?", (cutoff,))
+    db.execute("DELETE FROM poll_events WHERE ts < ?", (cutoff,))
     db.commit()
     if rows:
         log.info("cleanup: removed %d messages older than %d days", len(rows), RETENTION_DAYS)
@@ -941,43 +951,44 @@ async def main() -> None:
         events_ = diff_snapshots(old, new)
         if not events_:
             return
-        notes = []
+        # Poll changes are only logged (table poll_events, see show_polls.py), never sent to you.
+        # The only poll notification is the one for a deleted poll.
+        q = lambda v: f"“{v}”"
+        ts, state = now_iso(), poll_text(new)
         for e in events_:
             t = e["t"]
-            q = lambda v: f"“{esc(v)}”"
             if t == "question":
-                notes.append(f"✏️ Question changed: {q(e['old'])} → {q(e['new'])}")
+                line = f"Question changed: {q(e['old'])} → {q(e['new'])}"
             elif t == "closed":
-                notes.append("🔒 Poll was closed")
+                line = "Poll was closed"
             elif t == "reopened":
-                notes.append("🔓 Poll was reopened")
+                line = "Poll was reopened"
             elif t == "added":
-                by = f" by {esc(await uname(e['by']))}" if e["by"] else ""
-                notes.append(f"➕ Option added{by}: {q(e['text'])}")
+                by = f" by {await uname(e['by'])}" if e["by"] else ""
+                line = f"Option added{by}: {q(e['text'])}"
             elif t == "removed":
-                notes.append(f"➖ Option removed: {q(e['text'])}")
+                line = f"Option removed: {q(e['text'])}"
             elif t == "renamed":
-                notes.append(f"✏️ Option renamed: {q(e['old'])} → {q(e['new'])}")
+                line = f"Option renamed: {q(e['old'])} → {q(e['new'])}"
             elif t == "voted":
-                notes.append(f"🗳 {esc(await uname(e['uid']))} voted: {', '.join(map(q, e['opts']))}")
+                line = f"{await uname(e['uid'])} voted: {', '.join(map(q, e['opts']))}"
             elif t == "retracted":
-                notes.append(f"↩️ {esc(await uname(e['uid']))} retracted their vote ({', '.join(map(q, e['opts']))})")
+                line = f"{await uname(e['uid'])} retracted their vote ({', '.join(map(q, e['opts']))})"
             elif t == "revoted":
-                notes.append(
-                    f"🔁 {esc(await uname(e['uid']))} changed their vote: "
-                    f"{', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}"
-                )
+                line = f"{await uname(e['uid'])} changed their vote: {', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}"
             elif t == "anon_revote":
-                notes.append(f"🔁 Someone changed their vote: {', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}")
+                line = f"Someone changed their vote: {', '.join(map(q, e['old']))} → {', '.join(map(q, e['new']))}"
             elif t == "anon_vote":
-                notes.append(f"🗳 {e['n']} new vote(s)" + (f": {', '.join(map(q, e['opts']))}" if e["opts"] else ""))
+                line = f"{e['n']} new vote(s)" + (f": {', '.join(map(q, e['opts']))}" if e["opts"] else "")
             elif t == "anon_retract":
-                notes.append(f"↩️ {e['n']} vote(s) retracted" + (f" from {', '.join(map(q, e['opts']))}" if e["opts"] else ""))
-        fresh = db.execute(
-            "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", (row["chat_id"], row["msg_id"])
-        ).fetchone()
-        await send_card("📊 Poll updated", fresh, notes=tuple(notes))
-        await send_plain(poll_text(new))
+                line = f"{e['n']} vote(s) retracted" + (f" from {', '.join(map(q, e['opts']))}" if e["opts"] else "")
+            else:
+                line = t
+            db.execute(
+                "INSERT INTO poll_events (chat_id, msg_id, ts, kind, text, state) VALUES (?,?,?,?,?,?)",
+                (row["chat_id"], row["msg_id"], ts, t, line, state),
+            )
+        db.commit()
 
     @user.on(events.Raw(UpdateMessagePoll))
     async def on_poll_update(update):
