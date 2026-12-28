@@ -687,7 +687,16 @@ async def main() -> None:
     cleanup_old()
 
     sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
-    pending: dict[tuple[int, int], asyncio.Task] = {}
+    pending: dict[tuple[int, int], asyncio.Task] = {}  # media downloads in flight
+    naming: dict[tuple[int, int], asyncio.Task] = {}  # rows still waiting for names
+
+    async def settle(task: asyncio.Task | None, timeout: float) -> None:
+        """Let background work on a message finish before reporting it."""
+        if task:
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout)
+            except Exception:
+                pass
 
     # ---- sending reports
 
@@ -835,6 +844,7 @@ async def main() -> None:
     async def send_ttl_copy(chat_id: int, msg_id: int) -> None:
         """Send self-destructing media to the owner right after it was saved."""
         key = (chat_id, msg_id)
+        await settle(naming.get(key), 30)
         if not is_watched(chat_id):
             return
         # Mark it delivered first so the expiry handlers don't send it a second time.
@@ -872,11 +882,9 @@ async def main() -> None:
         chat_id = event.chat_id
         if chat_id == bot_me.id:
             return  # the bot's own chat with you
-        try:
-            sender = await msg.get_sender()
-            chat = await msg.get_chat()
-        except Exception:
-            sender = chat = None
+        # Nothing may be awaited before the row is written: a deletion can arrive
+        # within a fraction of a second and has to find it.
+        sender, chat = msg.sender, msg.chat  # whatever Telethon already has cached
         kind = media_kind(msg)
         note = None
         want_download = False
@@ -920,26 +928,51 @@ async def main() -> None:
                 desc,
                 json.dumps(native) if native else None,
                 media_sig(msg.media),
-                await build_context(msg, chat_id),
+                "",  # context: filled in by fill_details()
                 "" if snap else html_of(msg.raw_text or "", msg.entities),
             ),
         )
         db.commit()
+        key = (chat_id, msg.id)
+        # Both tasks are registered before anything yields, so other handlers can wait for them.
+        details = naming[key] = asyncio.create_task(fill_details(msg, chat_id))
         if want_download:
             if ttl:
                 log.info("self-destructing %s in %s/%s, saving it", kind, chat_id, msg.id)
             task = asyncio.create_task(download(msg, chat_id, size, urgent=bool(ttl)))
-            pending[(chat_id, msg.id)] = task
+            pending[key] = task
+        await details
+
+    async def fill_details(msg, chat_id: int) -> None:
+        """The slower lookups: sender and chat names, forward and reply context."""
+        key = (chat_id, msg.id)
+        try:
+            try:
+                sender = await msg.get_sender()
+                chat = await msg.get_chat()
+            except Exception:
+                sender = chat = None
+            db.execute(
+                "UPDATE messages SET sender_name = COALESCE(?, sender_name), "
+                "chat_title = COALESCE(?, chat_title), context = ? WHERE chat_id = ? AND msg_id = ?",
+                (
+                    display_name(sender) if sender is not None else None,
+                    display_name(chat) if chat is not None else None,
+                    await build_context(msg, chat_id),
+                    *key,
+                ),
+            )
+            db.commit()
+        except Exception:
+            log.exception("could not fill in details of %s/%s", *key)
+        finally:
+            naming.pop(key, None)
 
     async def deliver_deleted(row) -> None:
         """Send the saved copy of a deleted/expired message, once."""
         key = (row["chat_id"], row["msg_id"])
-        task = pending.get(key)
-        if task:  # media still downloading: let it finish first
-            try:
-                await asyncio.wait_for(asyncio.shield(task), 300)
-            except Exception:
-                pass
+        await settle(naming.get(key), 30)
+        await settle(pending.get(key), 300)  # media still downloading: let it finish first
         row = db.execute(
             "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", key
         ).fetchone()
@@ -1009,6 +1042,7 @@ async def main() -> None:
             chat_id = event.chat_id
             if chat_id == bot_me.id:
                 return
+            await settle(naming.get((chat_id, msg.id)), 30)
             row = db.execute(
                 "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", (chat_id, msg.id)
             ).fetchone()
