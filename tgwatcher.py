@@ -20,7 +20,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from telethon import TelegramClient, events, utils
+from telethon import Button, TelegramClient, errors, events, functions, utils
 from telethon.extensions import html as tl_html
 from telethon.tl import types as T
 from telethon.tl.types import MessageMediaPoll, PeerChannel, UpdateMessagePoll, User
@@ -93,6 +93,10 @@ db.executescript(
         state   TEXT
     );
     CREATE INDEX IF NOT EXISTS idx_poll_events ON poll_events (chat_id, msg_id);
+    CREATE TABLE IF NOT EXISTS chat_settings (
+        chat_id INTEGER PRIMARY KEY,
+        watched INTEGER NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS edits (
         chat_id  INTEGER NOT NULL,
         msg_id   INTEGER NOT NULL,
@@ -205,6 +209,43 @@ def cleanup_old() -> None:
     db.commit()
     if rows:
         log.info("cleanup: removed %d messages older than %d days", len(rows), RETENTION_DAYS)
+
+
+# ----------------------------------------------------------------- which chats report to you
+
+# History is saved for every chat. This only controls what gets sent to you.
+
+MENU_PAGE = 8
+
+
+def is_watched(chat_id: int) -> bool:
+    row = db.execute("SELECT watched FROM chat_settings WHERE chat_id = ?", (chat_id,)).fetchone()
+    return True if row is None else bool(row["watched"])
+
+
+def set_watched(chat_id: int, watched: bool) -> None:
+    db.execute("INSERT OR REPLACE INTO chat_settings (chat_id, watched) VALUES (?, ?)", (chat_id, int(watched)))
+    db.commit()
+
+
+def muted_ids() -> set[int]:
+    return {r["chat_id"] for r in db.execute("SELECT chat_id FROM chat_settings WHERE watched = 0")}
+
+
+def menu_page(chats: list[tuple[int, str]], muted: set[int], query: str, muted_only: bool, page: int):
+    """(filtered count, page actually shown, page count, [(button label, callback data)])."""
+    needle = query.casefold()
+    found = [
+        (cid, title) for cid, title in chats
+        if needle in title.casefold() and (not muted_only or cid in muted)
+    ]
+    pages = max(1, (len(found) + MENU_PAGE - 1) // MENU_PAGE)
+    page = min(max(page, 0), pages - 1)
+    buttons = [
+        (f"{'🔇' if cid in muted else '✅'} {title[:50]}", f"c:{cid}:{int(cid in muted)}")
+        for cid, title in found[page * MENU_PAGE : (page + 1) * MENU_PAGE]
+    ]
+    return len(found), page, pages, buttons
 
 
 # ----------------------------------------------------------------- helpers
@@ -498,11 +539,132 @@ async def main() -> None:
     await bot.start(bot_token=BOT_TOKEN)
     bot_me = await bot.get_me()
 
+    def _bot_api(method: str, payload: dict) -> None:
+        req = urllib.request.Request(
+            f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+            data=json.dumps(payload).encode(),
+            headers={"Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(req, timeout=30).read()
+        except urllib.error.HTTPError as e:
+            raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
+
+    # ---- controlling it from the bot
+
+    chat_cache: list[tuple[int, str]] = []
+    chat_cache_at = 0.0
+    menus: dict[int, tuple[str, bool, int]] = {}  # menu message id -> (query, muted only, page)
+
+    async def chat_list() -> list[tuple[int, str]]:
+        """All your chats, most recent first. Muted chats you have left are listed last."""
+        nonlocal chat_cache, chat_cache_at
+        now = asyncio.get_running_loop().time()
+        if not chat_cache or now - chat_cache_at > 60:
+            chat_cache = [
+                (d.id, "Saved Messages" if d.id == me.id else display_name(d.entity))
+                for d in await user.get_dialogs()
+                if d.id != bot_me.id
+            ]
+            chat_cache_at = now
+        known = {cid for cid, _ in chat_cache}
+        gone = []
+        for cid in muted_ids() - known:
+            r = db.execute(
+                "SELECT chat_title FROM messages WHERE chat_id = ? AND chat_title IS NOT NULL LIMIT 1", (cid,)
+            ).fetchone()
+            gone.append((cid, r["chat_title"] if r else str(cid)))
+        return chat_cache + gone
+
+    async def build_menu(query: str, muted_only: bool, page: int):
+        count, page, pages, items = menu_page(await chat_list(), muted_ids(), query, muted_only, page)
+        title = "Muted chats" if muted_only else "Chats"
+        if query:
+            title += f" matching “{esc(query)}”"
+        text = (
+            f"<b>{title}</b> ({count})\n"
+            "✅ sends you reports, 🔇 is muted. Tap to switch. History is saved either way."
+        )
+        rows = [[Button.inline(label, data.encode())] for label, data in items]
+        if pages > 1:
+            rows.append([
+                Button.inline("◀", f"p:{page - 1}".encode()),
+                Button.inline(f"{page + 1}/{pages}", b"noop"),
+                Button.inline("▶", f"p:{page + 1}".encode()),
+            ])
+        return text, rows or None, page
+
     @bot.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def on_bot_message(event):
         # Any message from the owner also lets the bot cache the owner's access hash.
-        if event.sender_id == owner_id and (event.raw_text or "").startswith("/start"):
-            await event.respond("tgwatcher is watching your chats.")
+        if event.sender_id != owner_id:
+            return
+        parts = (event.raw_text or "").split(maxsplit=1)
+        cmd = parts[0].split("@")[0] if parts else ""
+        if cmd == "/start":
+            await event.respond(
+                "tgwatcher is watching your chats.\n"
+                "/chats: choose which chats send you reports (/chats name to search)\n"
+                "/muted: the chats you have muted"
+            )
+        elif cmd in ("/chats", "/muted"):
+            query = parts[1].strip()[:50] if len(parts) > 1 else ""
+            muted_only = cmd == "/muted"
+            text, rows, page = await build_menu(query, muted_only, 0)
+            sent = await event.respond(text, buttons=rows)
+            menus[sent.id] = (query, muted_only, page)
+
+    @bot.on(events.CallbackQuery())
+    async def on_button(event):
+        if event.sender_id != owner_id:
+            await event.answer()
+            return
+        try:
+            kind, _, rest = event.data.decode().partition(":")
+            if kind in ("m", "u"):  # mute / unmute button under a report
+                chat_id, watched = int(rest), kind == "u"
+                set_watched(chat_id, watched)
+                await event.answer("Unmuted" if watched else "Muted. You won't get reports from this chat.")
+                await asyncio.to_thread(
+                    _bot_api, "editMessageReplyMarkup",
+                    {"chat_id": owner_id, "message_id": event.message_id, "reply_markup": mute_markup(chat_id)},
+                )
+                return
+            state = menus.get(event.message_id)
+            if state is None:  # menu from before a restart, or the no-op page counter
+                await event.answer("Send /chats again" if kind != "noop" else None)
+                return
+            query, muted_only, page = state
+            if kind == "c":
+                chat_id, watched = rest.rsplit(":", 1)
+                set_watched(int(chat_id), watched == "1")
+            elif kind == "p":
+                page = int(rest)
+            text, rows, page = await build_menu(query, muted_only, page)
+            menus[event.message_id] = (query, muted_only, page)
+            await event.answer()
+            try:
+                await event.edit(text, buttons=rows)
+            except errors.MessageNotModifiedError:
+                pass  # e.g. ▶ on the last page
+        except Exception:
+            log.exception("failed to handle a button")
+
+    def mute_markup(chat_id: int) -> dict:
+        label, kind = ("🔇 Mute this chat", "m") if is_watched(chat_id) else ("🔔 Unmute", "u")
+        return {"inline_keyboard": [[{"text": label, "callback_data": f"{kind}:{chat_id}"}]]}
+
+    try:
+        await bot(functions.bots.SetBotCommandsRequest(
+            scope=T.BotCommandScopeDefault(),
+            lang_code="",
+            commands=[
+                T.BotCommand("chats", "Choose which chats send you reports"),
+                T.BotCommand("muted", "Show muted chats"),
+            ],
+        ))
+    except Exception:
+        log.exception("could not register bot commands")
 
     async def owner_reachable() -> bool:
         try:
@@ -529,32 +691,25 @@ async def main() -> None:
 
     # ---- sending reports
 
-    def _post_rich(payload: dict) -> None:
-        req = urllib.request.Request(
-            f"https://api.telegram.org/bot{BOT_TOKEN}/sendRichMessage",
-            data=json.dumps(payload).encode(),
-            headers={"Content-Type": "application/json"},
-        )
-        try:
-            urllib.request.urlopen(req, timeout=30).read()
-        except urllib.error.HTTPError as e:
-            raise RuntimeError(f"HTTP {e.code}: {e.read().decode(errors='replace')[:300]}") from None
-
-    async def send_info(rich_html: str, fallback_html: str) -> None:
+    async def send_info(rich_html: str, fallback_html: str, chat_id: int | None = None) -> None:
         """Info card as a rich message (real <h2> headings); classic HTML if that fails."""
+        payload = {"chat_id": owner_id, "rich_message": {"html": rich_html}}
+        buttons = None
+        if chat_id is not None:
+            payload["reply_markup"] = mute_markup(chat_id)
+            b = payload["reply_markup"]["inline_keyboard"][0][0]
+            buttons = [Button.inline(b["text"], b["callback_data"].encode())]
         try:
-            await asyncio.to_thread(
-                _post_rich, {"chat_id": owner_id, "rich_message": {"html": rich_html}}
-            )
+            await asyncio.to_thread(_bot_api, "sendRichMessage", payload)
         except Exception as e:
             log.warning("rich message failed (%s), using classic formatting", e)
-            await bot.send_message(owner_id, fallback_html, link_preview=False)
+            await bot.send_message(owner_id, fallback_html, link_preview=False, buttons=buttons)
 
     async def send_plain(text: str) -> None:
         for part in chunks(text):
             await bot.send_message(owner_id, part, parse_mode=None, link_preview=False)
 
-    async def send_card(title: str, row=None, notes: tuple[str, ...] = ()) -> None:
+    async def send_card(title: str, row=None, notes: tuple[str, ...] = (), chat_id: int | None = None) -> None:
         """`title` and `notes` are trusted markup from this file; the row fields are escaped."""
         rich = [f"<h2>{title}</h2>"]
         classic = [f"<b>{title}</b>"]
@@ -571,7 +726,9 @@ async def main() -> None:
         for note in notes:
             rich.append(f"<p>{note}</p>")
             classic.append(note)
-        await send_info("".join(rich), "\n".join(classic))
+        if row is not None:
+            chat_id = row["chat_id"]
+        await send_info("".join(rich), "\n".join(classic), chat_id)
 
     async def send_formatted(text: str, formatted: str | None) -> None:
         """The message text with its original formatting; plain if that can't be sent."""
@@ -678,6 +835,8 @@ async def main() -> None:
     async def send_ttl_copy(chat_id: int, msg_id: int) -> None:
         """Send self-destructing media to the owner right after it was saved."""
         key = (chat_id, msg_id)
+        if not is_watched(chat_id):
+            return
         # Mark it delivered first so the expiry handlers don't send it a second time.
         db.execute("UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?", key)
         db.commit()
@@ -788,6 +947,8 @@ async def main() -> None:
             return
         db.execute("UPDATE messages SET deleted = 1 WHERE chat_id = ? AND msg_id = ?", key)
         db.commit()
+        if not is_watched(key[0]):
+            return  # muted: recorded as deleted, nothing sent
         for attempt in range(3):
             try:
                 await report_deleted(row)
@@ -831,12 +992,13 @@ async def main() -> None:
                     )
                     db.commit()
             return
-        await send_card(
-            "🖼 Media changed in an edit",
-            row,
-            notes=("<i>The old content is the first message below. The new content is saved and will be sent if the message is deleted.</i>",),
-        )
-        await send_copy(row)
+        if is_watched(row["chat_id"]):
+            await send_card(
+                "🖼 Media changed in an edit",
+                row,
+                notes=("<i>The old content is the first message below. The new content is saved and will be sent if the message is deleted.</i>",),
+            )
+            await send_copy(row)
         remove_media_file(row["media_path"])
         await store(msg, event)
 
@@ -864,13 +1026,14 @@ async def main() -> None:
             new_html = html_of(new_text, msg.entities)
             old_html = row["text_html"]  # NULL on rows saved before formatting was kept
             if new_text != row["text"] or (old_html is not None and new_html != old_html):
-                await send_card(
-                    "✏️ Edited message",
-                    row,
-                    notes=("<i>The text before the edit is the first message below, the text after it is the second.</i>",),
-                )
-                await send_formatted(row["text"] or "(empty)", old_html or None)
-                await send_formatted(new_text or "(empty)", new_html or None)
+                if is_watched(chat_id):
+                    await send_card(
+                        "✏️ Edited message",
+                        row,
+                        notes=("<i>The text before the edit is the first message below, the text after it is the second.</i>",),
+                    )
+                    await send_formatted(row["text"] or "(empty)", old_html or None)
+                    await send_formatted(new_text or "(empty)", new_html or None)
                 db.execute(
                     "INSERT INTO edits (chat_id, msg_id, old_text, new_text, ts) VALUES (?,?,?,?,?)",
                     (chat_id, msg.id, row["text"], new_text, now_iso()),
@@ -912,7 +1075,7 @@ async def main() -> None:
                         await deliver_deleted(row)
                     except Exception:
                         log.exception("failed to report deleted message %s", msg_id)
-            if unknown and event.chat_id is not None:
+            if unknown and event.chat_id is not None and is_watched(event.chat_id):
                 try:
                     title = display_name(await user.get_entity(event.chat_id))
                 except Exception:
@@ -923,6 +1086,7 @@ async def main() -> None:
                         f"<b>💬 Chat:</b> {esc(title)}",
                         f"<i>{unknown} message(s) deleted that weren't in the store, so there is no copy.</i>",
                     ),
+                    chat_id=event.chat_id,
                 )
         except Exception:
             log.exception("failed to handle deletion")

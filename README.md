@@ -23,6 +23,16 @@ Two Telegram clients run in one process:
 - a **user client** logged in as your account with `API_ID` and `API_HASH`. It sees all your chats.
 - a **bot client** using `BOT_TOKEN`. It sends the reports to you.
 
+## Controlling it from the bot
+
+History is saved from every chat. You choose which chats send you reports. All chats are on until you mute them.
+
+- `/chats` lists your chats with a ✅ / 🔇 button for each. `/chats name` searches by name.
+- `/muted` lists the muted chats.
+- Each report card has a **🔇 Mute this chat** button.
+
+Only your account can use these. Deletions and edits that happen while a chat is muted are not sent after you unmute it. The mute list is kept in `data/messages.db`, so `clear_data.sh` and `clear_everything.sh` reset it.
+
 ## Deploy on a VPS
 
 These steps are for a systemd server (Debian, Ubuntu, Fedora and similar). The repo uses SHA-256 object hashes, so you need **git 2.42 or newer**. Check with `git --version`.
