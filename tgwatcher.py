@@ -25,6 +25,8 @@ from telethon.extensions import html as tl_html
 from telethon.tl import types as T
 from telethon.tl.types import MessageMediaPoll, PeerChannel, UpdateMessagePoll, User
 
+import export
+
 BASE = Path(__file__).resolve().parent
 load_dotenv(BASE / ".env")
 
@@ -46,6 +48,9 @@ RETENTION_DAYS = int(os.getenv("RETENTION_DAYS", "30"))
 DATA = Path(os.getenv("DATA_DIR", "") or BASE / "data")
 MEDIA_DIR = DATA / "media"
 DOWNLOAD_CONCURRENCY = 3
+WIPE_QUIET_SECONDS = 5  # deletions are collected until a chat has been quiet this long
+WIPE_MIN_MESSAGES = 5  # fewer than this are always reported one by one
+EXPORT_DIR = DATA / "exports"
 POLL_REFRESH_SECONDS = int(os.getenv("POLL_REFRESH_SECONDS", "60"))
 TZ = ZoneInfo(os.getenv("TIMEZONE", "").strip()) if os.getenv("TIMEZONE", "").strip() else None  # None = server time
 POLL_WATCH_DAYS = 7  # keep re-reading a poll for this long after it was posted
@@ -685,6 +690,8 @@ async def main() -> None:
 
     rescan_media()
     cleanup_old()
+    for leftover in EXPORT_DIR.glob("*.zip"):  # from a run that was interrupted
+        leftover.unlink()
 
     sem = asyncio.Semaphore(DOWNLOAD_CONCURRENCY)
     pending: dict[tuple[int, int], asyncio.Task] = {}  # media downloads in flight
@@ -993,6 +1000,105 @@ async def main() -> None:
         db.execute("UPDATE messages SET deleted = 0 WHERE chat_id = ? AND msg_id = ?", key)
         db.commit()
 
+    # ---- collecting deletions, so a deleted chat becomes one archive
+
+    doomed: dict[int, set[int]] = {}  # chat id -> deleted message ids not yet reported
+    quiet_at: dict[int, float] = {}
+    flushers: dict[int, asyncio.Task] = {}
+
+    def queue_deleted(chat_id: int, msg_id: int) -> None:
+        doomed.setdefault(chat_id, set()).add(msg_id)
+        quiet_at[chat_id] = asyncio.get_running_loop().time() + WIPE_QUIET_SECONDS
+        if chat_id not in flushers:
+            flushers[chat_id] = asyncio.create_task(flush_deleted(chat_id))
+
+    async def flush_deleted(chat_id: int) -> None:
+        loop = asyncio.get_running_loop()
+        while (wait := quiet_at[chat_id] - loop.time()) > 0:
+            await asyncio.sleep(wait)
+        ids = sorted(doomed.pop(chat_id))
+        del quiet_at[chat_id], flushers[chat_id]  # later deletions start a new round
+        try:
+            if len(ids) >= WIPE_MIN_MESSAGES and is_watched(chat_id) and await chat_is_gone(chat_id):
+                await report_wipe(chat_id)
+                return
+        except Exception:
+            log.exception("failed to send the copy of chat %s", chat_id)
+            return
+        for msg_id in ids:
+            try:
+                row = db.execute(
+                    "SELECT * FROM messages WHERE chat_id = ? AND msg_id = ?", (chat_id, msg_id)
+                ).fetchone()
+                if row:
+                    await deliver_deleted(row)
+            except Exception:
+                log.exception("failed to report deleted message %s", msg_id)
+
+    async def chat_is_gone(chat_id: int) -> bool:
+        """True when nothing but service messages is left in the chat."""
+        try:
+            left = await user.get_messages(chat_id, limit=5)
+        except (ValueError, errors.ChannelPrivateError, errors.ChatIdInvalidError, errors.PeerIdInvalidError):
+            return True
+        except Exception:
+            log.exception("could not check whether chat %s still has messages", chat_id)
+            return False
+        return all(getattr(m, "action", None) is not None for m in left)
+
+    async def report_wipe(chat_id: int) -> None:
+        """Send one archive of the whole chat instead of a report per message."""
+        for key in [k for k in (*naming, *pending) if k[0] == chat_id]:
+            await settle(naming.get(key), 30)
+            await settle(pending.get(key), 300)
+        wiped = {
+            r["msg_id"] for r in
+            db.execute("SELECT msg_id FROM messages WHERE chat_id = ? AND deleted = 0", (chat_id,))
+        }
+        if not wiped:
+            return  # already sent
+
+        def mark(deleted: int) -> None:
+            db.executemany(
+                "UPDATE messages SET deleted = ? WHERE chat_id = ? AND msg_id = ?",
+                [(deleted, chat_id, m) for m in wiped],
+            )
+            db.commit()
+
+        mark(1)  # the chat is empty: later batches of ids must not report anything again
+        files: list[Path] = []
+        try:
+            chat = export.collect(db, chat_id, wiped, me.id, TZ)
+            files = await asyncio.to_thread(export.write_zips, chat, EXPORT_DIR)
+            todo = list(files)
+            card_sent = False
+            for attempt in range(3):
+                try:
+                    if not card_sent:
+                        await send_card(
+                            "🗑 Chat deleted",
+                            notes=(
+                                f"<b>💬 Chat:</b> {esc(chat['title'])}",
+                                f"<i>{chat['count']} saved messages. Unzip and open index.html or chat.md.</i>",
+                            ),
+                            chat_id=chat_id,
+                        )
+                        card_sent = True
+                    while todo:
+                        await bot.send_file(owner_id, todo[0], force_document=True)
+                        todo.pop(0)
+                    return
+                except Exception:
+                    log.exception("sending chat %s failed (attempt %d/3)", chat_id, attempt + 1)
+                    await asyncio.sleep(2 * (attempt + 1))
+            mark(0)  # not delivered
+        except Exception:
+            mark(0)
+            raise
+        finally:
+            for f in files:
+                f.unlink(missing_ok=True)
+
     @user.on(events.NewMessage())
     async def on_new(event):
         try:
@@ -1105,10 +1211,7 @@ async def main() -> None:
                         unknown += 1
                     continue
                 for row in rows:
-                    try:
-                        await deliver_deleted(row)
-                    except Exception:
-                        log.exception("failed to report deleted message %s", msg_id)
+                    queue_deleted(row["chat_id"], row["msg_id"])
             if unknown and event.chat_id is not None and is_watched(event.chat_id):
                 try:
                     title = display_name(await user.get_entity(event.chat_id))

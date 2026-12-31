@@ -33,6 +33,16 @@ History is saved from every chat. You choose which chats send you reports. All c
 
 Only your account can use these. Deletions and edits that happen while a chat is muted are not sent after you unmute it. The mute list is kept in `data/messages.db`, so `clear_data.sh` and `clear_everything.sh` reset it.
 
+## When a whole chat is deleted
+
+Instead of one report per message, you get a "🗑 Chat deleted" card and one zip:
+
+- `index.html`: the chat laid out as bubbles. Photos show in place, video and voice play in the browser.
+- `chat.md`: the same chat as Markdown.
+- `media/`: the saved files. Above 1.9 GB they continue in further parts, which you unzip into the same folder.
+
+It holds only what tgwatcher saved, so nothing from before it started or older than `RETENTION_DAYS`. A chat counts as deleted when 5 or more messages vanish and nothing is left in it. To tell the two apart, deletion reports arrive about 5 seconds late. Deleting a supergroup or channel itself may not report any message ids, and then nothing is sent.
+
 ## Deploy on a VPS
 
 These steps are for a systemd server (Debian, Ubuntu, Fedora and similar). The repo uses SHA-256 object hashes, so you need **git 2.42 or newer**. Check with `git --version`.
