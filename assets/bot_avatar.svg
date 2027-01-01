@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="640" viewBox="0 0 640 640">
+  <defs>
+    <linearGradient id="g" gradientUnits="userSpaceOnUse" x1="390" y1="460" x2="430" y2="200">
+      <stop offset="0.08" stop-color="#FF63A0"/>
+      <stop offset="0.81" stop-color="#FC413D"/>
+    </linearGradient>
+    <!-- the eye shape: two curved lids with rounded corners -->
+    <path id="eye" d="M102 296 Q320 44 538 296 Q552 310 538 324 Q320 576 102 324 Q88 310 102 296 Z"/>
+  </defs>
+  <rect width="640" height="640" fill="#fff"/>
+  <!-- pink layer peeking out underneath -->
+  <use href="#eye" y="28" fill="#FFACC2"/>
+  <use href="#eye" fill="url(#g)"/>
+  <!-- pupil -->
+  <circle cx="320" cy="310" r="70" fill="#fff"/>
+</svg>
